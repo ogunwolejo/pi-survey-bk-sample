@@ -2,18 +2,17 @@
  * Site Access Worker — processes BullMQ `send-site-access-email` jobs.
  *
  * Each job payload contains the site contact info, job details, and visit window.
- * Sends an email via SendGrid to the site contact.
+ * Sends an email via Resend to the site contact.
  * Bounce detection: logs to job record and notifies office manager.
  */
 
 import { Worker, Queue } from "bullmq";
-import sgMail from "@sendgrid/mail";
 import { prisma } from "../lib/prisma";
 import { workerLogger as logger } from "../lib/logger";
 import { getBullMQConnection } from "../lib/bullmq-connection";
-import { envStore } from "../env-store";
 import { UserRole } from "@prisma/client";
 import { siteAccessNotificationHtml } from "../services/email-templates";
+import { sendEmail } from "../services/email.service";
 
 export const SITE_ACCESS_QUEUE = "site-access-emails";
 
@@ -40,10 +39,6 @@ export function getSiteAccessQueue(): Queue {
 }
 
 export function startSiteAccessWorker(): Worker {
-  if (envStore.SENDGRID_API_KEY) {
-    sgMail.setApiKey(envStore.SENDGRID_API_KEY);
-  }
-
   const worker = new Worker<SiteAccessJobPayload>(
     SITE_ACCESS_QUEUE,
     async (job) => {
@@ -64,17 +59,9 @@ export function startSiteAccessWorker(): Worker {
         siteContactPhone: p.siteContactPhone,
       });
 
-      const fromEmail = envStore.SENDGRID_FROM_EMAIL ?? "noreply@pisurveying.com";
-
       try {
-        if (!envStore.SENDGRID_API_KEY) {
-          logger.info("[MOCK] Site access email skipped (no API key)", { to: p.siteContactEmail });
-          return;
-        }
-
-        await sgMail.send({
+        await sendEmail({
           to: p.siteContactEmail,
-          from: { email: fromEmail, name: "Pi Surveying" },
           subject: `Site Visit Notice — ${new Date(p.fieldDate).toLocaleDateString("en-US", { month: "short", day: "numeric" })} at ${p.propertyAddress}`,
           html,
         });

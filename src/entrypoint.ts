@@ -6,23 +6,14 @@
  */
 import "dotenv/config";
 import { spawnSync } from "child_process";
-import { migrationLog, seedLog, appLog, errorLog, successLog } from "./lib/deploy-logger";
+import { migrationLog, appLog, errorLog, successLog } from "./lib/deploy-logger";
 import { envStore, configureEnv } from "./env-store";
-import { runSeed } from "./seed";
 
 async function ensureDatabaseUrl(): Promise<void> {
   await configureEnv();
 
   process.env.DATABASE_URL = envStore.DATABASE_URL;
   migrationLog(`DATABASE_URL loaded from env-store (host: ${envStore.DB_HOST})`);
-}
-
-function isProductionEnv(): boolean {
-  return process.env.NODE_ENV === "production" || process.env.DCS_ENV === "production";
-}
-
-function shouldSeed(): boolean {
-  return true;
 }
 
 async function runMigration(): Promise<void> {
@@ -55,24 +46,6 @@ async function runMigration(): Promise<void> {
   successLog("Migration", `completed in ${Date.now() - start}ms`);
 }
 
-async function runSeedPhase(): Promise<void> {
-  if (!shouldSeed()) {
-    seedLog("Seed skipped (production environment)");
-    return;
-  }
-
-  seedLog("Starting database seed...");
-  const start = Date.now();
-
-  try {
-    await runSeed();
-    successLog("Seed", `completed in ${Date.now() - start}ms`);
-  } catch (err) {
-    errorLog("Seed", err instanceof Error ? err.message : String(err));
-    process.exit(1);
-  }
-}
-
 async function startServer(): Promise<void> {
   appLog("Starting application server...");
   await import("./server");
@@ -81,7 +54,6 @@ async function startServer(): Promise<void> {
 async function main(): Promise<void> {
   await ensureDatabaseUrl();
   await runMigration();
-  await runSeedPhase();
   await startServer();
 }
 

@@ -32,7 +32,7 @@ export async function previewPrice(quoteId: string): Promise<PriceBreakdown & { 
   const existing = await prisma.quote.findUnique({
     where: { id: quoteId },
     select: {
-      propertyCounty: true,
+      propertyCountry: true,
       lotSizeAcres: true,
       lotShape: true,
       drivewayType: true,
@@ -56,7 +56,7 @@ export async function previewPrice(quoteId: string): Promise<PriceBreakdown & { 
     return { ...saved, saved: true };
   }
 
-  const county = existing.propertyCounty?.toLowerCase();
+  const county = existing.propertyCountry?.toLowerCase();
   const basePrice = county ? (COUNTY_BASE_PRICES[county] ?? DEFAULT_BASE_PRICE) : DEFAULT_BASE_PRICE;
   const lineItems = buildDefaultLineItems(existing);
 

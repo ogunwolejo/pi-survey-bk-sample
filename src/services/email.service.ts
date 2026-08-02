@@ -1,17 +1,33 @@
-import sgMail from "@sendgrid/mail";
-import type { MailDataRequired } from "@sendgrid/mail";
+import { Resend } from "resend";
+import nodemailer, { type Transporter } from "nodemailer";
 import { envStore, AppEnv } from "../env-store";
 import { emailLogger as logger } from "../lib/logger";
-import { getStagingEmailOrOriginal } from "../lib/staging-email";
 
-// ─── Initialise SendGrid ────────────────────────────────────────────────────
+let resend: Resend | null = null;
+function getResend(): Resend {
+  if (!resend) resend = new Resend(envStore.RESEND_API_KEY);
+  return resend;
+}
 
-let initialised = false;
+let gmailTransporter: Transporter | null = null;
 
-function ensureInitialised(): void {
-  if (initialised) return;
-  sgMail.setApiKey(envStore.SENDGRID_API_KEY);
-  initialised = true;
+function canUseGmail(): boolean {
+  return Boolean(envStore.GMAIL_SMTP_USER && envStore.GMAIL_SMTP_APP_PASSWORD);
+}
+
+function getGmailTransporter(): Transporter {
+  if (!gmailTransporter) {
+    gmailTransporter = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      auth: {
+        user: envStore.GMAIL_SMTP_USER,
+        pass: envStore.GMAIL_SMTP_APP_PASSWORD,
+      },
+    });
+  }
+  return gmailTransporter;
 }
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -31,8 +47,6 @@ interface BaseEmailOptions {
   replyTo?: EmailRecipient;
   subject: string;
   customArgs?: Record<string, string>;
-  /** When true, bypass the staging email trap and send to the real address. */
-  skipTrap?: boolean;
 }
 
 export interface PlainEmailOptions extends BaseEmailOptions {
@@ -56,7 +70,7 @@ export interface OrderConfirmationEmailParams {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty?: string;
+  propertyCountry?: string;
   pin: string;
   closingDate?: Date | null;
   deliveryPreference?: string | null;
@@ -79,27 +93,74 @@ function normaliseList(
   return list.map(normalise);
 }
 
-/**
- * Applies the staging trap to every recipient address.
- * In production the addresses pass through unchanged.
- * In all other environments, if STAGING_TRAP_EMAIL is set, addresses are
- * rewritten so email never reaches real users (golden-tax pattern).
- */
-function trapRecipients(
-  recipients: EmailRecipient[] | undefined,
-): EmailRecipient[] | undefined {
-  if (!recipients) return undefined;
-  return recipients.map((r) => ({
-    ...r,
-    email: getStagingEmailOrOriginal(r.email),
-  }));
-}
-
 function defaultFrom(): EmailRecipient {
   return {
-    email: envStore.SENDGRID_FROM_EMAIL,
-    name: envStore.SENDGRID_FROM_NAME,
+    email: envStore.RESEND_FROM_EMAIL,
+    name: envStore.RESEND_FROM_NAME,
   };
+}
+
+function gmailFrom(): EmailRecipient {
+  return {
+    // Gmail only allows addresses configured on the Gmail account. Do not use
+    // Resend's onboarding sender when the Gmail fallback is active.
+    email: envStore.GMAIL_SMTP_FROM_EMAIL || envStore.GMAIL_SMTP_USER,
+    name: envStore.GMAIL_SMTP_FROM_NAME || envStore.RESEND_FROM_NAME || "Pi Surveying",
+  };
+}
+
+async function sendWithResend(
+  opts: PlainEmailOptions,
+  to: EmailRecipient[],
+  cc: EmailRecipient[] | undefined,
+  bcc: EmailRecipient[] | undefined,
+): Promise<string | null> {
+  if (!envStore.RESEND_API_KEY) return null;
+
+  try {
+    const from = opts.from ?? defaultFrom();
+    const { data, error } = await getResend().emails.send({
+      to: to.map((recipient) => recipient.name ? `${recipient.name} <${recipient.email}>` : recipient.email),
+      ...(cc ? { cc: cc.map((recipient) => recipient.email) } : {}),
+      ...(bcc ? { bcc: bcc.map((recipient) => recipient.email) } : {}),
+      from: `${from.name ?? "Pi Surveying"} <${from.email}>`,
+      ...(opts.replyTo ? { replyTo: opts.replyTo.email } : {}),
+      subject: opts.subject,
+      ...(opts.text ? { text: opts.text } : {}),
+      html: opts.html,
+      ...(opts.customArgs ? { headers: opts.customArgs } : {}),
+    });
+    return error ? null : (data?.id ?? null);
+  } catch {
+    return null;
+  }
+}
+
+async function sendWithGmail(
+  opts: PlainEmailOptions,
+  to: EmailRecipient[],
+  cc: EmailRecipient[] | undefined,
+  bcc: EmailRecipient[] | undefined,
+): Promise<string | null> {
+  if (!canUseGmail()) return null;
+
+  try {
+    const from = gmailFrom();
+    const result = await getGmailTransporter().sendMail({
+      to: to.map((recipient) => recipient.name ? `${recipient.name} <${recipient.email}>` : recipient.email),
+      ...(cc ? { cc: cc.map((recipient) => recipient.email) } : {}),
+      ...(bcc ? { bcc: bcc.map((recipient) => recipient.email) } : {}),
+      from: `${from.name ?? "Pi Surveying"} <${from.email}>`,
+      ...(opts.replyTo ? { replyTo: opts.replyTo.email } : {}),
+      subject: opts.subject,
+      ...(opts.text ? { text: opts.text } : {}),
+      html: opts.html,
+      ...(opts.customArgs ? { headers: opts.customArgs } : {}),
+    });
+    return result.messageId || null;
+  } catch {
+    return null;
+  }
 }
 
 // ─── Skipped environments ───────────────────────────────────────────────────
@@ -113,15 +174,13 @@ function shouldSkipSend(): boolean {
 // ─── Public API ─────────────────────────────────────────────────────────────
 
 /**
- * Send a plain-text / HTML email through SendGrid.
- * The staging trap is applied automatically to all recipients.
+ * Send through Resend first, then Gmail SMTP when it is configured. Delivery
+ * failures are intentionally non-fatal so they cannot break application flows.
  */
 export async function sendEmail(opts: PlainEmailOptions): Promise<string | null> {
-  const trap = opts.skipTrap ? (r: EmailRecipient[] | undefined) => r : trapRecipients;
-  const to = trap(normaliseList(opts.to));
-  const cc = trap(normaliseList(opts.cc));
-  const bcc = trap(normaliseList(opts.bcc));
-  const from = opts.from ?? defaultFrom();
+  const to = normaliseList(opts.to);
+  const cc = normaliseList(opts.cc);
+  const bcc = normaliseList(opts.bcc);
 
   if (shouldSkipSend()) {
     logger.info("[Email] Skipped (local/test)", {
@@ -131,94 +190,39 @@ export async function sendEmail(opts: PlainEmailOptions): Promise<string | null>
     return null;
   }
 
-  ensureInitialised();
-
-  const msg: MailDataRequired = {
-    to,
-    cc: cc ?? undefined,
-    bcc: bcc ?? undefined,
-    from,
-    ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
-    subject: opts.subject,
-    ...(opts.text ? { text: opts.text } : {}),
-    html: opts.html,
-    ...(opts.customArgs ? { customArgs: opts.customArgs } : {}),
-  };
-
-  try {
-    const [response] = await sgMail.send(msg);
-    const messageId =
-      (response?.headers?.["x-message-id"] as string | undefined) ?? null;
+  const resendMessageId = await sendWithResend(opts, to!, cc, bcc);
+  if (resendMessageId) {
     logger.info("[Email] Sent", {
       to,
       subject: opts.subject,
-      messageId,
+      messageId: resendMessageId,
+      provider: "resend",
     });
-    return messageId;
-  } catch (error) {
-    logger.error("[Email] Send failed", {
-      error: extractSendGridError(error),
+    return resendMessageId;
+  }
+
+  const gmailMessageId = await sendWithGmail(opts, to!, cc, bcc);
+  if (gmailMessageId) {
+    logger.info("[Email] Sent", {
       to,
       subject: opts.subject,
+      messageId: gmailMessageId,
+      provider: "gmail",
     });
-    throw error;
+    return gmailMessageId;
   }
+
+  return null;
 }
 
 /**
- * Send an email using a SendGrid dynamic template.
- * The staging trap is applied automatically to all recipients.
+ * Resend does not host SendGrid-compatible dynamic templates. Keep template
+ * rendering in application code and pass HTML to sendEmail instead.
  */
 export async function sendTemplateEmail(
   opts: TemplateEmailOptions,
 ): Promise<string | null> {
-  const to = trapRecipients(normaliseList(opts.to));
-  const cc = trapRecipients(normaliseList(opts.cc));
-  const bcc = trapRecipients(normaliseList(opts.bcc));
-  const from = opts.from ?? defaultFrom();
-
-  if (shouldSkipSend()) {
-    logger.info("[Email] Skipped template (local/test)", {
-      to,
-      templateId: opts.templateId,
-      subject: opts.subject,
-    });
-    return null;
-  }
-
-  ensureInitialised();
-
-  const msg: MailDataRequired = {
-    to,
-    cc: cc ?? undefined,
-    bcc: bcc ?? undefined,
-    from,
-    ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
-    subject: opts.subject,
-    templateId: opts.templateId,
-    dynamicTemplateData: opts.dynamicTemplateData,
-    ...(opts.customArgs ? { customArgs: opts.customArgs } : {}),
-  };
-
-  try {
-    const [response] = await sgMail.send(msg);
-    const messageId =
-      (response?.headers?.["x-message-id"] as string | undefined) ?? null;
-    logger.info("[Email] Template sent", {
-      to,
-      templateId: opts.templateId,
-      subject: opts.subject,
-      messageId,
-    });
-    return messageId;
-  } catch (error) {
-    logger.error("[Email] Template send failed", {
-      error: extractSendGridError(error),
-      to,
-      templateId: opts.templateId,
-    });
-    throw error;
-  }
+  throw new Error(`Resend does not support external template ID ${opts.templateId}; render this template in code.`);
 }
 
 // ─── Auth Verification Emails ───────────────────────────────────────────────
@@ -256,11 +260,8 @@ export async function sendMagicLinkEmail(
   magicLinkUrl: string,
   purpose: VerificationPurpose,
 ): Promise<string | null> {
-  const deliveryEmail = getStagingEmailOrOriginal(email);
-
   logDevBanner("MAGIC LINK", {
     Email: email,
-    ...(deliveryEmail !== email ? { "Delivers to": deliveryEmail } : {}),
     Purpose: purpose,
     URL: magicLinkUrl,
   });
@@ -274,7 +275,6 @@ export async function sendMagicLinkEmail(
     to: email,
     subject,
     html: magicLinkEmailHtml(magicLinkUrl, purpose),
-    skipTrap: true,
   });
 }
 
@@ -283,11 +283,8 @@ export async function sendOtpEmail(
   code: string,
   purpose: VerificationPurpose,
 ): Promise<string | null> {
-  const deliveryEmail = getStagingEmailOrOriginal(email);
-
   logDevBanner("OTP CODE", {
     Email: email,
-    ...(deliveryEmail !== email ? { "Delivers to": deliveryEmail } : {}),
     Purpose: purpose,
     Code: code,
   });
@@ -301,24 +298,7 @@ export async function sendOtpEmail(
     to: email,
     subject,
     html: otpEmailHtml(code, purpose),
-    skipTrap: true,
   });
-}
-
-// ─── Error extraction ───────────────────────────────────────────────────────
-
-function extractSendGridError(err: unknown): string {
-  if (err instanceof Error) {
-    const sgErr = err as Error & {
-      response?: { body?: { errors?: Array<{ message: string }> } };
-    };
-    const nested = sgErr.response?.body?.errors;
-    if (Array.isArray(nested) && nested.length > 0) {
-      return nested.map((e) => e.message).join("; ");
-    }
-    return sgErr.message;
-  }
-  return String(err);
 }
 
 // ─── Order Created Notification Email ───────────────────────────────────────
@@ -334,10 +314,10 @@ export interface OrderCreatedEmailParams {
 
 export async function sendOrderCreatedEmail(
   params: OrderCreatedEmailParams,
+  recipients: string[],
 ): Promise<void> {
-  const hollyEmail = envStore.HOLLY_EMAIL;
-  if (!hollyEmail) {
-    logger.warn("[Email] HOLLY_EMAIL not configured, skipping order created email", {
+  if (recipients.length === 0) {
+    logger.warn("[Email] No recipients configured, skipping order created email", {
       orderId: params.orderId,
       orderNumber: params.orderNumber,
     });
@@ -389,18 +369,18 @@ export async function sendOrderCreatedEmail(
 </html>`;
 
   try {
-    await sendEmail({
-      to: hollyEmail,
+    await Promise.all(recipients.map((to) => sendEmail({
+      to,
       subject: `New Order #${orderNumber} — ${clientName}`,
       html,
-    });
-    logger.info("[Email] Order created email sent to Holly", {
+    })));
+    logger.info("[Email] Order created email sent", {
       orderNumber,
       orderId,
-      to: hollyEmail,
+      recipientCount: recipients.length,
     });
   } catch (error) {
-    logger.error("[Email] Failed to send order created email to Holly", {
+    logger.error("[Email] Failed to send order created email", {
       error: error instanceof Error ? error.message : String(error),
       orderNumber,
       orderId,
@@ -445,7 +425,7 @@ export async function sendOrderConfirmationEmail(
     propertyCity: params.propertyCity,
     propertyState: params.propertyState,
     propertyZip: params.propertyZip,
-    propertyCounty: params.propertyCounty,
+    propertyCountry: params.propertyCountry,
     pin: params.pin,
     closingDate: formatDateForEmail(params.closingDate),
     deliveryPreference: params.deliveryPreference ?? undefined,

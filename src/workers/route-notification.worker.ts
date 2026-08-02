@@ -1,10 +1,9 @@
 import { Worker, Queue } from "bullmq";
-import sgMail from "@sendgrid/mail";
 import { prisma } from "../lib/prisma";
 import { workerLogger as logger } from "../lib/logger";
 import { getBullMQConnection } from "../lib/bullmq-connection";
-import { envStore } from "../env-store";
 import { routeReminderNotificationHtml } from "../services/email-templates";
+import { sendEmail } from "../services/email.service";
 
 export const ROUTE_NOTIFICATION_QUEUE = "route-crew-notifications";
 
@@ -27,10 +26,6 @@ export function getRouteNotificationQueue(): Queue {
 }
 
 export function startRouteNotificationWorker(): Worker {
-  if (envStore.SENDGRID_API_KEY) {
-    sgMail.setApiKey(envStore.SENDGRID_API_KEY);
-  }
-
   const worker = new Worker<RouteNotificationPayload>(
     ROUTE_NOTIFICATION_QUEUE,
     async (job) => {
@@ -48,19 +43,8 @@ export function startRouteNotificationWorker(): Worker {
         estimatedDriveTime: p.estimatedDriveTime,
       });
 
-      const fromEmail = envStore.SENDGRID_FROM_EMAIL ?? "noreply@pisurveying.com";
-
-      if (!envStore.SENDGRID_API_KEY) {
-        logger.info("[MOCK] Route reminder email skipped (no API key)", {
-          routeId: p.routeId,
-          to: p.recipientEmails,
-        });
-        return;
-      }
-
-      await sgMail.sendMultiple({
+      await sendEmail({
         to: p.recipientEmails,
-        from: { email: fromEmail, name: "Pi Surveying" },
         subject: `Route Reminder — ${p.routeDate}`,
         html,
       });

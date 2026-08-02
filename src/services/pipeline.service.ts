@@ -11,6 +11,7 @@ const PIPELINE_STATUSES: JobStatus[] = [
   JobStatus.pls_review,
   JobStatus.awaiting_corrections,
   JobStatus.ready_for_delivery,
+  JobStatus.complete,
 ];
 
 export async function getPipelineBoard(team?: string, isAlta?: boolean) {

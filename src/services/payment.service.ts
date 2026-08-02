@@ -90,8 +90,12 @@ export async function createPayment(input: CreatePaymentInput) {
     if (!order) throw new NotFoundError("Order not found");
 
     const currentBalance = Number(order.balanceRemaining);
-    if (currentBalance <= 0 && input.amount > 0) {
+    const appliedAmount = input.baseAmount ?? input.amount;
+    if (currentBalance <= 0 && appliedAmount > 0) {
       throw new AppError("FULLY_PAID", "Order is fully paid — no balance remaining", 409);
+    }
+    if (appliedAmount > currentBalance + 0.005) {
+      throw new ValidationError("Payment exceeds the remaining order balance");
     }
 
     const resolvedStatus = input.status ?? "completed";
@@ -129,7 +133,7 @@ export async function createPayment(input: CreatePaymentInput) {
 
     if (resolvedStatus === "completed") {
       const price = Number(order.price ?? 0);
-      const newAmountPaid = Number(order.amountPaid) + input.amount;
+      const newAmountPaid = Number(order.amountPaid) + appliedAmount;
       const newBalance = Math.max(0, Math.round((price - newAmountPaid) * 100) / 100);
 
       await tx.order.update({

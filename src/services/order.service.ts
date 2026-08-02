@@ -13,7 +13,6 @@ import {
   LockedGates,
   DeliveryPreference,
   InvoiceStatus,
-  County,
 } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { withTransaction } from "../lib/transaction";
@@ -33,7 +32,7 @@ export interface OrderFilters {
   dateTo?: Date;
   dueDateFrom?: Date;
   dueDateTo?: Date;
-  county?: string;
+  country?: string;
   surveyType?: string;
   paymentStatus?: string;
 }
@@ -53,7 +52,7 @@ export interface CreateOrderData {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty: string;
+  propertyCountry?: string;
   pin: string;
   additionalPins?: string[];
   propertyType?: "sfr" | "sfr_townhome" | "apartment" | "commercial" | "vacant_land" | "farm" | "other";
@@ -134,7 +133,7 @@ export async function create(data: CreateOrderData, userId?: string): Promise<ob
         propertyCity: data.propertyCity,
         propertyState: data.propertyState,
         propertyZip: data.propertyZip,
-        propertyCounty: data.propertyCounty as County | undefined,
+        propertyCountry: data.propertyCountry ?? undefined,
         pin: data.pin,
         additionalPins: data.additionalPins ?? [],
         propertyType: data.propertyType as PropertyType | undefined,
@@ -227,7 +226,7 @@ export async function createFromQuote(
           propertyCity: quote.propertyCity,
           propertyState: quote.propertyState,
           propertyZip: quote.propertyZip,
-          propertyCounty: quote.propertyCounty,
+          propertyCountry: quote.propertyCountry,
           pin: quote.pin,
           additionalPins: quote.additionalPins,
           surveyType: quote.surveyType!,
@@ -285,8 +284,8 @@ export async function list(
     deletedAt: null,
     ...(teamFilter?.team ? { team: teamFilter.team as Team } : {}),
     ...(filters.status ? { status: filters.status as OrderStatus } : {}),
-    ...(filters.county
-      ? { propertyCounty: filters.county as County }
+    ...(filters.country
+      ? { propertyCountry: filters.country }
       : {}),
     ...(filters.surveyType ? { surveyType: filters.surveyType as SurveyType } : {}),
     ...(filters.dateFrom || filters.dateTo
@@ -414,7 +413,7 @@ export async function update(
       ...(data.propertyCity ? { propertyCity: data.propertyCity } : {}),
       ...(data.propertyState ? { propertyState: data.propertyState } : {}),
       ...(data.propertyZip ? { propertyZip: data.propertyZip } : {}),
-      ...(data.propertyCounty ? { propertyCounty: data.propertyCounty as County } : {}),
+      ...(data.propertyCountry ? { propertyCountry: data.propertyCountry } : {}),
       ...(data.pin ? { pin: data.pin } : {}),
       ...(data.additionalPins !== undefined ? { additionalPins: data.additionalPins } : {}),
       ...(data.propertyType ? { propertyType: data.propertyType as PropertyType } : {}),
@@ -457,7 +456,7 @@ export async function update(
 
 export async function transitionStatus(
   id: string,
-  toStatus: OrderStatus,
+  toStatus: OrderStatus | string,
   notes?: string,
   userId?: string,
   io?: { emit?: (event: string, data: unknown) => void }
@@ -501,7 +500,7 @@ export async function transitionStatus(
           propertyCity: true,
           propertyState: true,
           propertyZip: true,
-          propertyCounty: true,
+          propertyCountry: true,
           pin: true,
           additionalPins: true,
           pinLatitude: true,
@@ -524,7 +523,7 @@ export async function transitionStatus(
           propertyCity: fullOrder!.propertyCity,
           propertyState: fullOrder!.propertyState,
           propertyZip: fullOrder!.propertyZip,
-          propertyCounty: fullOrder!.propertyCounty,
+          propertyCountry: fullOrder!.propertyCountry,
           pin: fullOrder!.pin,
           additionalPins: fullOrder!.additionalPins ?? [],
           propertyLat: fullOrder!.pinLatitude,

@@ -3,12 +3,12 @@ import { redis } from "../lib/redis";
 import { JobStatus, RouteStatus, Team } from "@prisma/client";
 import { pipelineLogger as logger } from "../lib/logger";
 import { envStore } from "../env-store";
-import sgMail from "@sendgrid/mail";
 import { scheduleSiteAccessEmail, cancelSiteAccessEmail, rescheduleSiteAccessEmails } from "./site-access.service";
 import { routePublishedNotificationHtml, routeCancelledNotificationHtml, routeUpdatedNotificationHtml } from "./email-templates";
 import { haversineDistance } from "../lib/haversine";
 import { getRouteNotificationQueue, type RouteNotificationPayload } from "../workers/route-notification.worker";
 import { batchGeocode, buildAddressString } from "../lib/geocode";
+import { sendEmail } from "./email.service";
 
 const DIRECTIONS_CACHE_TTL = 15 * 60; // 15 minutes
 
@@ -343,7 +343,7 @@ export async function getCalendarCounts(
     SELECT j.field_date::text as date, COUNT(*)::int as count
     FROM jobs j
     WHERE j.assigned_crew_id = ${crewId}
-      AND j.status = 'assigned'
+      AND j.status IN ('assigned', 'in_progress')
       AND j.field_date IS NOT NULL
       AND j.field_date >= ${monthStart}
       AND j.field_date <= ${monthEnd}
@@ -371,11 +371,18 @@ export async function getAvailableJobs(
   refLng?: number,
   excludeRouteId?: string
 ) {
+  const selectedDayStart = new Date(date);
+  selectedDayStart.setUTCHours(0, 0, 0, 0);
   const jobs = await prisma.job.findMany({
     where: {
       assignedCrewId: crewId,
-      fieldDate: date,
-      status: JobStatus.assigned,
+      // Keep unfinished work routeable after its scheduled/due date. This also
+      // covers a late job whose old field date was moved into the future.
+      OR: [
+        { fieldDate: { lte: date } },
+        { internalDueDate: { lt: selectedDayStart } },
+      ],
+      status: { in: [JobStatus.assigned, JobStatus.in_progress] },
       deletedAt: null,
       routeJobs: {
         none: {
@@ -393,6 +400,7 @@ export async function getAvailableJobs(
       propertyLat: true,
       propertyLng: true,
       fieldDate: true,
+      internalDueDate: true,
       stakingRequired: true,
       isAlta: true,
       specialNotes: true,
@@ -723,9 +731,18 @@ export async function publishRoute(routeId: string, publishedById: string) {
       where: { id: routeId },
       data: { status: RouteStatus.published, publishedAt: new Date(), publishedById },
     });
+    // Retain in-progress jobs exactly as they are; publishing a catch-up route
+    // must never move field work backwards to assigned.
     await tx.job.updateMany({
       where: { id: { in: route.routeJobs.map((rj) => rj.jobId) } },
-      data: { assignedCrewId: route.crewId, status: JobStatus.assigned },
+      data: { assignedCrewId: route.crewId },
+    });
+    await tx.job.updateMany({
+      where: {
+        id: { in: route.routeJobs.map((rj) => rj.jobId) },
+        status: JobStatus.unassigned,
+      },
+      data: { status: JobStatus.assigned },
     });
     return r;
   });
@@ -742,16 +759,14 @@ export async function publishRoute(routeId: string, publishedById: string) {
       : "No address",
   }));
 
-  if (envStore.SENDGRID_API_KEY && crewUsers.length > 0) {
-    sgMail.setApiKey(envStore.SENDGRID_API_KEY);
+  if (crewUsers.length > 0) {
     const html = routePublishedNotificationHtml({
       crewName: route.crew?.name ?? "Team",
       routeDate: routeDateStr,
       jobs: jobList,
     });
-    await sgMail.sendMultiple({
+    await sendEmail({
       to: crewUsers.map((u) => u.email),
-      from: { email: envStore.SENDGRID_FROM_EMAIL ?? "noreply@pisurveying.com", name: "Pi Surveying" },
       subject: `Your Route is Ready — ${routeDateStr}`,
       html,
     }).catch((err) => logger.warn("Crew route email failed", { error: err }));
@@ -817,8 +832,7 @@ export async function cancelRoute(routeId: string, reason: string) {
 
   // Notify crew
   const crewUsers = route.crew?.members ?? [];
-  if (envStore.SENDGRID_API_KEY && crewUsers.length > 0) {
-    sgMail.setApiKey(envStore.SENDGRID_API_KEY);
+  if (crewUsers.length > 0) {
     const routeDateStr = route.routeDate.toLocaleDateString("en-US", {
       weekday: "long", month: "long", day: "numeric",
     });
@@ -827,9 +841,8 @@ export async function cancelRoute(routeId: string, reason: string) {
       routeDate: routeDateStr,
       reason,
     });
-    await sgMail.sendMultiple({
+    await sendEmail({
       to: crewUsers.map((u) => u.email),
-      from: { email: envStore.SENDGRID_FROM_EMAIL ?? "noreply@pisurveying.com", name: "Pi Surveying" },
       subject: `Route Cancelled — ${routeDateStr}`,
       html,
     }).catch((err) => logger.warn("Crew cancellation email failed", { error: err }));
@@ -950,7 +963,11 @@ export async function updatePublishedRoute(params: UpdatePublishedRouteParams) {
       if (addedJobIds.length > 0) {
         await tx.job.updateMany({
           where: { id: { in: addedJobIds } },
-          data: { assignedCrewId: route.crewId, status: JobStatus.assigned },
+          data: { assignedCrewId: route.crewId },
+        });
+        await tx.job.updateMany({
+          where: { id: { in: addedJobIds }, status: JobStatus.unassigned },
+          data: { status: JobStatus.assigned },
         });
       }
 
@@ -1018,8 +1035,7 @@ export async function updatePublishedRoute(params: UpdatePublishedRouteParams) {
 
     // Notify crew of the change
     const crewUsers = route.crew?.members ?? [];
-    if (envStore.SENDGRID_API_KEY && crewUsers.length > 0) {
-      sgMail.setApiKey(envStore.SENDGRID_API_KEY);
+    if (crewUsers.length > 0) {
       const routeDateStr = route.routeDate.toLocaleDateString("en-US", {
         weekday: "long", month: "long", day: "numeric",
       });
@@ -1029,9 +1045,8 @@ export async function updatePublishedRoute(params: UpdatePublishedRouteParams) {
         changeDescription: `Route jobs have been updated (${jobIds?.length ?? 0} jobs in updated route).`,
         frontendUrl: `${envStore.FRONTEND_URL}/routes/${routeId}`,
       });
-      await sgMail.sendMultiple({
+      await sendEmail({
         to: crewUsers.map((u) => u.email),
-        from: { email: envStore.SENDGRID_FROM_EMAIL ?? "noreply@pisurveying.com", name: "Pi Surveying" },
         subject: `Route Updated — ${routeDateStr}`,
         html,
       }).catch((err) => logger.warn("Crew route-updated email failed", { error: err }));

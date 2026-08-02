@@ -12,11 +12,10 @@ import {
   detectPaymentRequirement,
   type PaymentDetectionResult,
 } from "./payment-detection.service";
-import {
-  fireUnifiedEvent,
-  CustomerIoEventsNames,
-} from "./customerio.service";
 import { createSystemEvent as createChatSystemEvent } from "./chat.service";
+import { scheduleClientReminders } from "../workers/client-reminder.worker";
+import { sendEmail } from "./email.service";
+import { proposalReminderEmailHtml } from "./email-templates";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -35,7 +34,23 @@ interface SendOrderToClientOptions {
 }
 
 const TOKEN_EXPIRY_DAYS = 30;
-const CARD_FEE_RATE = 0.03;
+
+function sendOrderProposalEmail(
+  order: { orderNumber: string; client: { email: string; firstName: string } },
+  tokenUrl: string,
+): void {
+  void sendEmail({
+    to: order.client.email,
+    subject: `Your Pi Surveying order proposal #${order.orderNumber} is ready`,
+    html: proposalReminderEmailHtml({
+      clientFirstName: order.client.firstName,
+      sourceNumber: order.orderNumber,
+      sourceType: "order",
+      reminderNumber: 1,
+      proposalUrl: tokenUrl,
+    }),
+  });
+}
 
 // ─── Payment Detection ───────────────────────────────────────────────────────
 
@@ -113,19 +128,6 @@ export async function loadAndValidateOrderToken(token: string) {
   }
 
   return tokenRecord;
-}
-
-// ─── Address Helpers ──────────────────────────────────────────────────────────
-
-function formatPropertyAddress(order: {
-  propertyAddressLine1: string | null;
-  propertyCity: string | null;
-  propertyState: string | null;
-  propertyZip: string | null;
-}): string {
-  return [order.propertyAddressLine1, order.propertyCity, order.propertyState]
-    .filter(Boolean)
-    .join(", ");
 }
 
 // ─── Send Order to Client ────────────────────────────────────────────────────
@@ -213,35 +215,12 @@ export async function sendOrderToClient(
   });
 
   const tokenUrl = `${envStore.FRONTEND_URL}/order-proposal/${token.token}`;
-  const clientName = [order.client.firstName, order.client.lastName]
-    .filter(Boolean)
-    .join(" ");
-  const propertyAddress = formatPropertyAddress(order);
-
-  fireUnifiedEvent({
-    contactId: order.clientId ?? order.id,
-    identifyAttributes: {
-      email: order.client.email,
-      first_name: order.client.firstName,
-      last_name: order.client.lastName,
-    },
-    unifiedEventName: CustomerIoEventsNames.PROPOSAL_SENT,
-    legacyEventName: CustomerIoEventsNames.ORDER_PROPOSAL_SENT,
-    attributes: {
-      source_type: "order",
-      source_id: order.id,
-      source_number: order.orderNumber,
-      client_name: clientName,
-      client_email: order.client.email,
-      property_address: propertyAddress,
-      amount: String(Number(order.price)),
-      payment_terms: detection.paymentTerms,
-      payment_required: detection.paymentRequired,
-      proposal_url: tokenUrl,
-      card_fee_rate: `${CARD_FEE_RATE * 100}%`,
-      ach_fee_rate: "0%",
-    },
-  });
+  sendOrderProposalEmail(order as { orderNumber: string; client: { email: string; firstName: string } }, tokenUrl);
+  void scheduleClientReminders({
+    type: "proposal", sourceType: "order", sourceId: order.id,
+    email: order.client.email, firstName: order.client.firstName,
+    sourceNumber: order.orderNumber, url: tokenUrl,
+  }).catch((err: unknown) => logger.warn("Unable to schedule order proposal reminders", { err, orderId: order.id }));
 
   if (opts.io) {
     opts.io.to(ROOM_PREFIXES.ORDER(opts.orderId)).emit("order:status_changed", {
@@ -361,35 +340,12 @@ export async function resendOrderToClient(
   });
 
   const tokenUrl = `${envStore.FRONTEND_URL}/order-proposal/${token.token}`;
-  const clientName = [order.client.firstName, order.client.lastName]
-    .filter(Boolean)
-    .join(" ");
-  const propertyAddress = formatPropertyAddress(order);
-
-  fireUnifiedEvent({
-    contactId: order.clientId ?? order.id,
-    identifyAttributes: {
-      email: order.client.email,
-      first_name: order.client.firstName,
-      last_name: order.client.lastName,
-    },
-    unifiedEventName: CustomerIoEventsNames.PROPOSAL_SENT,
-    legacyEventName: CustomerIoEventsNames.ORDER_PROPOSAL_SENT,
-    attributes: {
-      source_type: "order",
-      source_id: order.id,
-      source_number: order.orderNumber,
-      client_name: clientName,
-      client_email: order.client.email,
-      property_address: propertyAddress,
-      amount: String(Number(order.price)),
-      payment_terms: detection.paymentTerms,
-      payment_required: detection.paymentRequired,
-      proposal_url: tokenUrl,
-      card_fee_rate: `${CARD_FEE_RATE * 100}%`,
-      ach_fee_rate: "0%",
-    },
-  });
+  sendOrderProposalEmail(order as { orderNumber: string; client: { email: string; firstName: string } }, tokenUrl);
+  void scheduleClientReminders({
+    type: "proposal", sourceType: "order", sourceId: order.id,
+    email: order.client.email, firstName: order.client.firstName,
+    sourceNumber: order.orderNumber, url: tokenUrl,
+  }).catch((err: unknown) => logger.warn("Unable to schedule order proposal reminders", { err, orderId: order.id }));
 
   if (opts.io) {
     opts.io.to(ROOM_PREFIXES.ORDER(opts.orderId)).emit("order:resent_to_client", {

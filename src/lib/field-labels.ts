@@ -18,7 +18,7 @@ const FIELD_LABELS: Record<string, string> = {
   surveyType: "Survey Type",
   propertyType: "Property Type",
   customerType: "Customer Type",
-  propertyCounty: "County",
+  propertyCountry: "Country",
   propertyAddressLine1: "Property Address Line 1",
   propertyAddressLine2: "Property Address Line 2",
   propertyCity: "City",
@@ -117,7 +117,7 @@ const ENUM_VALUE_LABELS: Record<string, Record<string, string>> = {
     government_municipality: "Government/Municipality",
     other: "Other",
   },
-  propertyCounty: {
+  propertyCountry: {
     cook: "Cook",
     dupage: "DuPage",
     will: "Will",

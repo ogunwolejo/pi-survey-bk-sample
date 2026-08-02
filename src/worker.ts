@@ -3,7 +3,8 @@ import { configureEnv } from "./env-store";
 import { workerLogger as logger } from "./lib/logger";
 import { prisma } from "./lib/prisma";
 import { redis } from "./lib/redis";
-import { startCustomerIoWorker } from "./lib/customerio-worker";
+import { startFormAbandonmentWorker } from "./workers/form-abandonment.worker";
+import { startClientReminderWorker } from "./workers/client-reminder.worker";
 import { startEscalationWorker } from "./workers/escalation.worker";
 import { startSiteAccessWorker } from "./workers/site-access.worker";
 import { startRouteNotificationWorker } from "./workers/route-notification.worker";
@@ -13,7 +14,8 @@ async function bootstrap(): Promise<void> {
 
   logger.info("Starting BullMQ workers…");
 
-  startCustomerIoWorker();
+  startFormAbandonmentWorker();
+  startClientReminderWorker();
   startEscalationWorker();
   startSiteAccessWorker();
   startRouteNotificationWorker();

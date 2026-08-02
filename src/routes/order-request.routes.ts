@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Server as SocketServer } from "socket.io";
-import { OrderStatus, type County } from "@prisma/client";
+import { OrderStatus } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { publicRateLimit } from "../middleware/rate-limit.middleware";
 import { validateBody } from "../middleware/validate.middleware";
@@ -13,7 +13,7 @@ import { emitDashboardEvent } from "../lib/socket-emitter";
 import { findOrCreateFromSubmission } from "../services/contact.service";
 import { calculateDates } from "../services/date-calculation.service";
 import { notifyAdminsOrderNew } from "../services/notification.service";
-import { identifyAndTrackEvent, CustomerIoEventsNames } from "../services/customerio.service";
+import { cancelFormAbandonmentReminders, scheduleFormAbandonmentReminders } from "../workers/form-abandonment.worker";
 import { sendOrderConfirmationEmail } from "../services/email.service";
 import { envStore } from "../env-store";
 
@@ -34,9 +34,9 @@ const finalizeSchema = z.object({
   propertyAddressLine1: z.string().min(1),
   propertyAddressLine2: z.string().optional(),
   propertyCity: z.string().min(1),
-  propertyState: z.string().length(2),
+  propertyState: z.string().trim().min(1),
   propertyZip: z.string().min(5),
-  propertyCounty: z.string().min(1),
+  propertyCountry: z.string().trim().optional().transform((value) => value || undefined),
   pin: z.string().min(1),
   additionalPins: z.array(z.string()).default([]),
   propertyType: z
@@ -93,16 +93,8 @@ router.post(
         email: body.email,
       });
 
-      identifyAndTrackEvent(
-        order.id,
-        { email: body.email, first_name: body.firstName, last_name: body.lastName },
-        CustomerIoEventsNames.ORDER_FORM_STARTED,
-        {
-          order_id: order.id,
-          order_number: order.orderNumber,
-          form_resume_url: `${envStore.FRONTEND_URL}/order?resume=${order.id}`,
-        },
-      ).catch((err) => logger.warn("CustomerIO order_form_started failed", { err }));
+      scheduleFormAbandonmentReminders({ formType: "order", draftId: order.id, email: body.email, firstName: body.firstName, resumeUrl: `${envStore.FRONTEND_URL}/order?resume=${order.id}` })
+        .catch((err) => logger.warn("Unable to schedule order form reminders", { err }));
 
       const io = req.app.get("io") as SocketServer | undefined;
       emitDashboardEvent(io, "dashboard:orders", "order:created", {
@@ -152,7 +144,7 @@ router.get(
           propertyCity: true,
           propertyState: true,
           propertyZip: true,
-          propertyCounty: true,
+          propertyCountry: true,
           pin: true,
           additionalPins: true,
           propertyType: true,
@@ -304,7 +296,7 @@ router.put(
           propertyCity: body.propertyCity,
           propertyState: body.propertyState,
           propertyZip: body.propertyZip,
-          propertyCounty: body.propertyCounty as County | undefined,
+          propertyCountry: body.propertyCountry ?? undefined,
           pin: body.pin,
           additionalPins: body.additionalPins,
           propertyType: body.propertyType,
@@ -339,14 +331,7 @@ router.put(
         orderNumber: updated.orderNumber,
       });
 
-      if (order.email) {
-        identifyAndTrackEvent(
-          order.id,
-          { email: order.email, first_name: order.firstName, last_name: order.lastName },
-          CustomerIoEventsNames.ORDER_FORM_COMPLETED,
-          { order_id: updated.id, order_number: updated.orderNumber },
-        ).catch((err: unknown) => logger.warn("CustomerIO order_form_completed failed", { err }));
-      }
+      void cancelFormAbandonmentReminders("order", order.id);
 
       const io = req.app.get("io") as SocketServer | undefined;
       emitDashboardEvent(io, "dashboard:orders", "order:updated", {
@@ -369,7 +354,7 @@ router.put(
           propertyCity: updated.propertyCity ?? "",
           propertyState: updated.propertyState ?? "",
           propertyZip: updated.propertyZip ?? "",
-          propertyCounty: updated.propertyCounty ?? undefined,
+          propertyCountry: updated.propertyCountry ?? undefined,
           pin: updated.pin ?? "",
           closingDate: updated.closingDate,
           deliveryPreference: updated.deliveryPreference,

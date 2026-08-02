@@ -45,11 +45,12 @@ vi.mock("../../lib/redis", () => ({
 }));
 
 vi.mock("../../env-store", () => ({
-  envStore: { FRONTEND_URL: "http://localhost:3000" },
+  envStore: { FRONTEND_URL: "http://localhost:3000", BOOTSTRAP_MODE: "live" },
 }));
 
 vi.mock("../../lib/logger", () => ({
   logger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() },
+  authLogger: { info: vi.fn(), error: vi.fn(), warn: vi.fn() },
 }));
 
 import * as authService from "../../services/auth.service";
@@ -191,21 +192,45 @@ describe("POST /auth/signout", () => {
   });
 });
 
+// ─── POST /auth/check-email ─────────────────────────────────────────────────
+
+describe("POST /auth/check-email", () => {
+  it("returns ACCOUNT_NOT_FOUND before sign-in methods are displayed", async () => {
+    mockAuthService.findUserByEmail.mockResolvedValue(null);
+
+    const res = await makeRequest("post", "/auth/check-email", { email: "unknown@test.com" });
+
+    expect(res.status).toBe(404);
+    expect(res.body).toEqual(expect.objectContaining({
+      error: expect.objectContaining({ code: "ACCOUNT_NOT_FOUND" }),
+    }));
+  });
+
+  it("confirms an active account with web access", async () => {
+    mockAuthService.findUserByEmail.mockResolvedValue({
+      id: "u-1", email: "admin@test.com", isActive: true, platformAccess: "both",
+    } as never);
+
+    const res = await makeRequest("post", "/auth/check-email", { email: "admin@test.com" });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ data: { email: "admin@test.com", exists: true } });
+  });
+});
+
 // ─── POST /auth/magic-link ──────────────────────────────────────────────────
 
 describe("POST /auth/magic-link", () => {
-  it("returns success message regardless of email existence (enumeration prevention)", async () => {
+  it("rejects an unknown email", async () => {
     mockAuthService.findUserByEmail.mockResolvedValue(null);
 
     const res = await makeRequest("post", "/auth/magic-link", {
       email: "unknown@test.com",
     });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect(res.body).toEqual({
-      data: expect.objectContaining({
-        message: expect.stringContaining("If an account exists"),
-      }),
+      error: expect.objectContaining({ code: "ACCOUNT_NOT_FOUND" }),
     });
     expect(mockVerification.createMagicLink).not.toHaveBeenCalled();
   });
@@ -230,7 +255,7 @@ describe("POST /auth/magic-link", () => {
     expect(mockVerification.createMagicLink).toHaveBeenCalled();
   });
 
-  it("does not send email when user is inactive", async () => {
+  it("rejects an inactive account", async () => {
     mockAuthService.findUserByEmail.mockResolvedValue({
       id: "u-1",
       email: "inactive@test.com",
@@ -242,7 +267,10 @@ describe("POST /auth/magic-link", () => {
       email: "inactive@test.com",
     });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual(expect.objectContaining({
+      error: expect.objectContaining({ code: "ACCOUNT_INACTIVE" }),
+    }));
     expect(mockVerification.createMagicLink).not.toHaveBeenCalled();
   });
 });
@@ -264,7 +292,7 @@ describe("GET /auth/magic-link/verify/:token", () => {
     const res = await makeRequest("get", "/auth/magic-link/verify/valid-token");
 
     expect(res.status).toBe(200);
-    expect(mockAuthService.createSessionForUser).toHaveBeenCalledWith("admin@test.com");
+    expect(mockAuthService.createSessionForUser).toHaveBeenCalledWith("admin@test.com", "web");
   });
 
   it("calls completeInvitationSetup for invitation purpose", async () => {
@@ -292,18 +320,16 @@ describe("GET /auth/magic-link/verify/:token", () => {
 // ─── POST /auth/otp ─────────────────────────────────────────────────────────
 
 describe("POST /auth/otp", () => {
-  it("returns success message regardless of email existence", async () => {
+  it("rejects an unknown email", async () => {
     mockAuthService.findUserByEmail.mockResolvedValue(null);
 
     const res = await makeRequest("post", "/auth/otp", {
       email: "unknown@test.com",
     });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
     expect(res.body).toEqual({
-      data: expect.objectContaining({
-        message: expect.stringContaining("If an account exists"),
-      }),
+      error: expect.objectContaining({ code: "ACCOUNT_NOT_FOUND" }),
     });
   });
 
@@ -347,7 +373,7 @@ describe("POST /auth/otp/verify", () => {
     });
 
     expect(res.status).toBe(200);
-    expect(mockAuthService.createSessionForUser).toHaveBeenCalledWith("admin@test.com");
+    expect(mockAuthService.createSessionForUser).toHaveBeenCalledWith("admin@test.com", "web");
   });
 
   it("calls completeInvitationSetup for invitation purpose", async () => {

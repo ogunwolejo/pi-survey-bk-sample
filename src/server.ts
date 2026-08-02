@@ -10,23 +10,14 @@ import { generalLogger as logger, socketLogger } from "./lib/logger";
 import { verifyToken } from "./lib/jwt";
 import { ROOM_PREFIXES } from "./lib/socket-rooms";
 import { startDashboardEventWorker, getEventsSince } from "./lib/dashboard-event-queue";
-import { startCustomerIoWorker } from "./lib/customerio-worker";
+import { startFormAbandonmentWorker } from "./workers/form-abandonment.worker";
 import { startEscalationWorker } from "./workers/escalation.worker";
 import { startSiteAccessWorker } from "./workers/site-access.worker";
 import { setSocketServer } from "./lib/socket-emitter";
 import { startPaymentAuditWorker } from "./services/payment-audit.service";
-import { runSeed } from "./seed";
 
 async function bootstrap() {
   await configureEnv();
-
-  // Run database seed on startup
-  try {
-    await runSeed();
-    logger.info("Database seed completed");
-  } catch (err) {
-    logger.error("Database seed failed", { error: String(err) });
-  }
 
   const PORT = parseInt(envStore.PORT, 10);
 
@@ -52,7 +43,7 @@ async function bootstrap() {
 
   // Start BullMQ workers
   startDashboardEventWorker(io);
-  startCustomerIoWorker();
+  startFormAbandonmentWorker();
   startEscalationWorker();
   startSiteAccessWorker();
   startPaymentAuditWorker();

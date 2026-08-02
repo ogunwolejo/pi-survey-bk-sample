@@ -1,10 +1,10 @@
 import type { Server as SocketServer } from "socket.io";
-import type { OrderSource } from "@prisma/client";
+import type { OrderSource, UserRole } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { generalLogger as logger } from "../lib/logger";
 import { envStore } from "../env-store";
 import { ROOM_PREFIXES } from "../lib/socket-rooms";
-import { sendEmail, sendOrderCreatedEmail } from "./email.service";
+import { sendEmail } from "./email.service";
 import { sendPushToUser } from "../lib/web-push";
 import {
   adminOrderNotificationEmailHtml,
@@ -22,6 +22,8 @@ interface OrderForNotification {
   id: string;
   orderNumber: string;
   price: { toString(): string } | number | string | null;
+  amountPaid?: { toString(): string } | number | string | null;
+  balanceRemaining?: { toString(): string } | number | string | null;
   surveyType: string | null;
   propertyAddressLine1: string | null;
   propertyCity: string | null;
@@ -46,35 +48,22 @@ interface UserRecipient {
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * Dispatches a new-order notification to Holly across three independent
+ * Dispatches a new-order notification to the active office managers across
+ * three independent
  * channels: in-app (Socket.io + DB record), email (SendGrid), and browser
  * push (Web Push API).
  *
  * Each channel is wrapped in its own try/catch — a failure in one channel
  * never blocks the others. This function is always safe to call fire-and-forget.
  */
-export async function notifyHollyOrderCreated(
+export async function notifyOfficeManagersOrderCreated(
   order: OrderForNotification,
   quote: QuoteForNotification,
   io: SocketServer | undefined,
 ): Promise<void> {
-  const hollyEmail = envStore.HOLLY_EMAIL;
-  if (!hollyEmail) {
-    logger.warn("[NotificationService] HOLLY_EMAIL not configured, skipping order notification", {
-      orderId: order.id,
-      orderNumber: order.orderNumber,
-    });
-    return;
-  }
-
-  const holly = await prisma.user.findFirst({
-    where: { email: hollyEmail, isActive: true },
-    select: { id: true, email: true },
-  });
-
-  if (!holly) {
-    logger.warn("[NotificationService] Holly user not found by HOLLY_EMAIL", {
-      hollyEmail,
+  const recipients = await resolveUsersByRoles(["office_manager"]);
+  if (recipients.length === 0) {
+    logger.warn("[NotificationService] No active office manager found for order notification", {
       orderId: order.id,
     });
     return;
@@ -83,18 +72,18 @@ export async function notifyHollyOrderCreated(
   const clientName = `${quote.client.firstName} ${quote.client.lastName}`;
   const propertyAddress = `${order.propertyAddressLine1}, ${order.propertyCity}, ${order.propertyState} ${order.propertyZip}`;
   const surveyType = order.surveyType ?? "Land Survey";
-  const price = Number(order.price).toFixed(2);
-
   const title = `New Order #${order.orderNumber}`;
   const message = `${clientName} — ${propertyAddress}`;
 
   logger.info("[NotificationService] Dispatching order created notifications", {
     orderNumber: order.orderNumber,
-    hollyId: holly.id,
+    recipientCount: recipients.length,
     channels: ["in-app", "email", "push"],
   });
 
-  await dispatchToUser(holly, title, message, "order_created", order, io, clientName);
+  await Promise.all(recipients.map((recipient) =>
+    dispatchToUser(recipient, title, message, "order_created", order, io, clientName),
+  ));
 }
 
 // ─── Shared 3-channel dispatcher ─────────────────────────────────────────────
@@ -157,6 +146,8 @@ async function dispatchToUser(
             propertyState: order.propertyState ?? "",
             propertyZip: order.propertyZip ?? "",
             price: order.price != null ? String(order.price) : null,
+            paymentReceived: order.amountPaid != null ? String(order.amountPaid) : null,
+            balanceRemaining: order.balanceRemaining != null ? String(order.balanceRemaining) : null,
             source: order.source,
             portalUrl,
           }),
@@ -193,58 +184,19 @@ async function dispatchToUser(
   ]);
 }
 
-// ─── Resolve user by env-var email ───────────────────────────────────────────
+// ─── Resolve active recipients by authorization role ────────────────────────
 
-async function resolveUserByEnvEmail(
-  envKey: string,
-  email: string,
-  context: string,
-): Promise<UserRecipient | null> {
-  if (!email) {
-    logger.warn(`[NotificationService] ${envKey} not configured, skipping ${context}`);
-    return null;
-  }
-  const user = await prisma.user.findFirst({
-    where: { email, isActive: true },
+async function resolveUsersByRoles(roles: UserRole[]): Promise<UserRecipient[]> {
+  return prisma.user.findMany({
+    where: { role: { in: roles }, isActive: true },
     select: { id: true, email: true },
   });
-  if (!user) {
-    logger.warn(`[NotificationService] User not found for ${envKey}`, { email, context });
-    return null;
-  }
-  return user;
 }
 
 // ─── T007: Resolve Research Leaders ──────────────────────────────────────────
 
 async function resolveResearchLeaders(): Promise<UserRecipient[]> {
-  const roleUsers = await prisma.user.findMany({
-    where: { role: "pls_reviewer", isActive: true },
-    select: { id: true, email: true },
-  });
-
-  if (roleUsers.length > 0) {
-    return roleUsers;
-  }
-
-  // Fallback: env-var email match
-  const fallbackEmail = envStore.RESEARCH_LEADER_EMAIL;
-  if (!fallbackEmail) {
-    logger.warn("[NotificationService] No research_leader users and RESEARCH_LEADER_EMAIL not configured");
-    return [];
-  }
-
-  const fallbackUser = await prisma.user.findFirst({
-    where: { email: fallbackEmail, isActive: true },
-    select: { id: true, email: true },
-  });
-
-  if (!fallbackUser) {
-    logger.warn("[NotificationService] RESEARCH_LEADER_EMAIL user not found", { email: fallbackEmail });
-    return [];
-  }
-
-  return [fallbackUser];
+  return resolveUsersByRoles(["pls_reviewer"]);
 }
 
 // ─── T008: Notify Research Leader(s) ─────────────────────────────────────────
@@ -278,7 +230,7 @@ export async function notifyResearchLeader(
   );
 }
 
-// ─── T009: Notify Admins (Holly + Alex) on order "new" ──────────────────────
+// ─── T009: Notify Admins on order "new" ─────────────────────────────────────
 
 export async function notifyAdminsOrderNew(
   order: OrderForNotification,
@@ -288,23 +240,9 @@ export async function notifyAdminsOrderNew(
   const source = order.source ?? "internal";
   const isPublic = source === "website";
 
-  const recipients: UserRecipient[] = [];
-
-  const holly = await resolveUserByEnvEmail(
-    "HOLLY_EMAIL",
-    envStore.HOLLY_EMAIL,
-    "admin order new notification",
+  const recipients = await resolveUsersByRoles(
+    isPublic ? ["office_manager", "admin", "super_admin"] : ["office_manager"],
   );
-  if (holly) recipients.push(holly);
-
-  if (isPublic) {
-    const alex = await resolveUserByEnvEmail(
-      "ALEX_EMAIL",
-      envStore.ALEX_EMAIL,
-      "admin order new notification (public)",
-    );
-    if (alex) recipients.push(alex);
-  }
 
   if (recipients.length === 0) {
     logger.warn("[NotificationService] No admin recipients for order new notification", {
@@ -354,23 +292,9 @@ export async function notifyAdminsQuoteNew(
   const source = quote.source ?? "internal";
   const isPublic = source === "website";
 
-  const recipients: UserRecipient[] = [];
-
-  const holly = await resolveUserByEnvEmail(
-    "HOLLY_EMAIL",
-    envStore.HOLLY_EMAIL,
-    "admin quote new notification",
+  const recipients = await resolveUsersByRoles(
+    isPublic ? ["office_manager", "admin", "super_admin"] : ["office_manager"],
   );
-  if (holly) recipients.push(holly);
-
-  if (isPublic) {
-    const alex = await resolveUserByEnvEmail(
-      "ALEX_EMAIL",
-      envStore.ALEX_EMAIL,
-      "admin quote new notification (public)",
-    );
-    if (alex) recipients.push(alex);
-  }
 
   if (recipients.length === 0) {
     logger.warn("[NotificationService] No admin recipients for quote new notification", {

@@ -1,15 +1,17 @@
 import { Router } from "express";
 import { z } from "zod";
+import { Prisma, UserRole } from "@prisma/client";
 import { requireAuth } from "../middleware/auth.middleware";
 import { validateBody } from "../middleware/validate.middleware";
 import { authRateLimit } from "../middleware/rate-limit.middleware";
 import { sendSuccess, sendNoContent, sendError } from "../lib/response";
-import { AppError, AuthorizationError, ValidationError } from "../lib/errors";
+import { AppError, AuthorizationError, ConflictError, ValidationError } from "../lib/errors";
 import * as authService from "../services/auth.service";
 import * as verificationService from "../services/verification.service";
 import { sendMagicLinkEmail, sendOtpEmail } from "../services/email.service";
 import { envStore } from "../env-store";
 import { authLogger as logger } from "../lib/logger";
+import { prisma } from "../lib/prisma";
 
 const router = Router();
 
@@ -22,6 +24,11 @@ const signinSchema = z.object({
 });
 
 const requestMagicLinkSchema = z.object({
+  email: z.string().email().transform((v) => v.toLowerCase().trim()),
+  platform: z.enum(["web", "mobile"]).default("web"),
+});
+
+const checkEmailSchema = z.object({
   email: z.string().email().transform((v) => v.toLowerCase().trim()),
   platform: z.enum(["web", "mobile"]).default("web"),
 });
@@ -52,6 +59,164 @@ const setupSchema = z.object({
   confirmPassword: z.string().min(1).optional(),
   notificationPreferences: z.record(z.unknown()).optional(),
 });
+
+const staffMemberSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  email: z.string().email().transform((v) => v.toLowerCase().trim()),
+  role: z.nativeEnum(UserRole).refine((role) => role !== UserRole.super_admin, {
+    message: "Staff members cannot be assigned the super admin role during setup",
+  }),
+  title: z.string().trim().min(1).max(255),
+  platform_access: z.enum(["web", "mobile", "both"]).default("both"),
+  team: z.enum(["residential", "public", "both"]).default("both"),
+});
+
+const bootstrapSchema = z.object({
+  super_admin: z.object({
+    name: z.string().trim().min(1).max(255),
+    email: z.string().email().transform((v) => v.toLowerCase().trim()),
+    title: z.string().trim().min(1).max(255).default("Super Admin"),
+  }),
+  staff: z.array(staffMemberSchema).max(50).default([]),
+}).superRefine(({ super_admin, staff }, ctx) => {
+  if (envStore.BOOTSTRAP_MODE === "testing") return;
+  const emails = [super_admin.email, ...staff.map((member) => member.email)];
+  if (new Set(emails).size !== emails.length) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Each account must use a different email address" });
+  }
+});
+
+/**
+ * Sign-in is deliberately an explicit account check: the client must not offer
+ * a verification method for an email that cannot sign in on that platform.
+ */
+function assertCanSignIn(
+  user: Awaited<ReturnType<typeof authService.findUserByEmail>>,
+  platform: "web" | "mobile",
+) {
+  if (!user) {
+    throw new AppError("ACCOUNT_NOT_FOUND", "No account exists for this email address.", 404);
+  }
+  if (!user.isActive) {
+    throw new AppError("ACCOUNT_INACTIVE", "This account is inactive. Contact an administrator for access.", 403);
+  }
+  if (user.platformAccess !== "both" && user.platformAccess !== platform) {
+    throw new AppError(
+      "PLATFORM_ACCESS_DENIED",
+      platform === "web"
+        ? "This account is configured for mobile access only. Please use the Pi Surveying mobile app."
+        : "This account is not configured for mobile access.",
+      403,
+    );
+  }
+  return user;
+}
+
+// ─── POST /auth/bootstrap ───────────────────────────────────────────────────
+// The first account is created through this endpoint. Once any user exists it
+// is permanently closed, so it cannot be used as a public registration route.
+router.post("/bootstrap", authRateLimit, validateBody(bootstrapSchema), async (req, res) => {
+  try {
+    const { super_admin, staff } = req.body as z.infer<typeof bootstrapSchema>;
+
+    const users = await prisma.$transaction(async (tx) => {
+      const submittedEmails = [...new Set([super_admin.email, ...staff.map((member) => member.email)])];
+      const existingUsers = await tx.user.findMany({
+        where: { email: { in: submittedEmails } },
+        select: { email: true },
+      });
+      if (existingUsers.length > 0) {
+        throw new ConflictError(
+          `An account already exists for: ${existingUsers.map((user) => user.email).join(", ")}`,
+        );
+      }
+
+      const userCount = await tx.user.count();
+      if (userCount > 0) {
+        throw new ConflictError("Initial account setup has already been completed");
+      }
+
+      const superAdmin = await tx.user.create({
+        data: {
+          name: super_admin.name,
+          email: super_admin.email,
+          title: super_admin.title,
+          role: UserRole.super_admin,
+          platformAccess: "both",
+          team: "both",
+          isActive: true,
+        },
+      });
+
+      const usersByEmail = new Map([[superAdmin.email, superAdmin]]);
+      const staffUsers = await Promise.all(staff.map(async (member) => {
+        // User.email is intentionally unique. In testing mode, repeating an
+        // email means the same login represents those bootstrap entries; the
+        // super-admin role remains the highest effective permission.
+        const existing = usersByEmail.get(member.email);
+        if (existing && envStore.BOOTSTRAP_MODE === "testing") return existing;
+
+        const staffUser = await tx.user.create({
+          data: {
+            name: member.name,
+            email: member.email,
+            title: member.title,
+            role: member.role,
+            platformAccess: member.platform_access,
+            team: member.team,
+            isActive: true,
+          },
+        });
+        usersByEmail.set(member.email, staffUser);
+        return staffUser;
+      }));
+
+      return [...new Map([superAdmin, ...staffUsers].map((user) => [user.id, user])).values()];
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+
+    await Promise.all(users.map(async (user) => {
+      const { token } = await verificationService.createMagicLink({
+        email: user.email,
+        userId: user.id,
+        method: "magic_link",
+        purpose: "signin",
+      });
+      const magicLinkUrl = `${envStore.FRONTEND_URL}/magic-link/${token}`;
+      await sendMagicLinkEmail(user.email, magicLinkUrl, "signin").catch((error) => {
+        logger.error("Failed to send initial magic link", { email: user.email, error: String(error) });
+      });
+    }));
+
+    logger.info("Initial passwordless accounts created", {
+      superAdminId: users[0]!.id,
+      staffCount: staff.length,
+    });
+    sendSuccess(res, {
+      message: "Accounts created. Each person has been sent a magic sign-in link.",
+      staffCount: staff.length,
+    }, 201);
+  } catch (err) {
+    sendError(res, err);
+  }
+});
+
+// ─── POST /auth/check-email ─────────────────────────────────────────────────
+// Called before the UI displays a verification method. This is intentionally
+// not enumeration-safe because the product requires a clear unknown-email error.
+router.post(
+  "/check-email",
+  authRateLimit,
+  validateBody(checkEmailSchema),
+  async (req, res) => {
+    try {
+      const { email, platform } = req.body as z.infer<typeof checkEmailSchema>;
+      const user = assertCanSignIn(await authService.findUserByEmail(email), platform);
+      sendSuccess(res, { email: user.email, exists: true });
+    } catch (err) {
+      sendError(res, err);
+    }
+  },
+);
 
 // ─── POST /auth/signin (Mobile Only) ─────────────────────────────────────────
 
@@ -100,31 +265,23 @@ router.post(
     try {
       const { email, platform } = req.body as z.infer<typeof requestMagicLinkSchema>;
 
-      const user = await authService.findUserByEmail(email);
+      const user = assertCanSignIn(await authService.findUserByEmail(email), platform);
+      const { token } = await verificationService.createMagicLink({
+        email,
+        userId: user.id,
+        method: "magic_link",
+        purpose: "signin",
+      });
 
-      if (user?.isActive) {
-        const platformOk =
-          user.platformAccess === "both" || user.platformAccess === platform;
+      const magicLinkUrl = `${envStore.FRONTEND_URL}/magic-link/${token}`;
 
-        if (platformOk) {
-          const { token } = await verificationService.createMagicLink({
-            email,
-            userId: user.id,
-            method: "magic_link",
-            purpose: "signin",
-          });
-
-          const magicLinkUrl = `${envStore.FRONTEND_URL}/magic-link/${token}`;
-
-          await sendMagicLinkEmail(email, magicLinkUrl, "signin").catch((err) => {
-            logger.error("[Auth] Failed to send magic link email", { error: String(err), email });
-          });
-        }
-      }
+      await sendMagicLinkEmail(email, magicLinkUrl, "signin").catch((err) => {
+        logger.error("[Auth] Failed to send magic link email", { error: String(err), email });
+      });
 
       logger.info("Magic link sign-in request processed", { email });
       sendSuccess(res, {
-        message: "If an account exists for this email, a sign-in link has been sent.",
+        message: "A sign-in link has been sent to your email.",
         expiresInSeconds: 900,
       });
     } catch (err) {
@@ -168,12 +325,10 @@ router.post(
     try {
       const { email, platform } = req.body as z.infer<typeof requestOtpSchema>;
 
-      // Always generate and send OTP — user will be auto-created on verify if needed
-      const user = await authService.findUserByEmail(email);
-
+      const user = assertCanSignIn(await authService.findUserByEmail(email), platform);
       await verificationService.createOtp({
         email,
-        userId: user?.id ?? null,
+        userId: user.id,
         method: "otp",
         purpose: "signin",
       });
@@ -185,7 +340,7 @@ router.post(
         });
       }
 
-      logger.info("OTP sign-in request processed", { email, existingUser: !!user });
+      logger.info("OTP sign-in request processed", { email, existingUser: true });
       sendSuccess(res, {
         message: "A verification code has been sent to your email.",
         expiresInSeconds: 600,
@@ -216,8 +371,7 @@ router.post(
         return;
       }
 
-      // Auto-create user with admin role if they don't exist
-      const session = await authService.findOrCreateAndLogin(result.email, platform);
+      const session = await authService.createSessionForUser(result.email, platform);
       logger.info("OTP verified, session created", { email: result.email, platform });
       sendSuccess(res, session);
     } catch (err) {
@@ -242,45 +396,38 @@ router.post(
         return;
       }
 
-      const user = await authService.findUserByEmail(email);
+      const user = assertCanSignIn(await authService.findUserByEmail(email), platform);
 
-      if (user?.isActive) {
-        const platformOk =
-          user.platformAccess === "both" || user.platformAccess === platform;
-
-        if (platformOk) {
-          if (method === "magic_link") {
-            const { token } = await verificationService.createMagicLink({
-              email,
-              userId: user.id,
-              method: "magic_link",
-              purpose: "signin",
-            });
-            const magicLinkUrl = `${envStore.FRONTEND_URL}/magic-link/${token}`;
-            await sendMagicLinkEmail(email, magicLinkUrl, "signin").catch((err) => {
-              logger.error("[Auth] Failed to resend magic link", { error: String(err), email });
-            });
-          } else {
-            await verificationService.createOtp({
-              email,
-              userId: user.id,
-              method: "otp",
-              purpose: "signin",
-            });
-            const code = await verificationService.getOtpCode(email);
-            if (code) {
-              await sendOtpEmail(email, code, "signin").catch((err) => {
-                logger.error("[Auth] Failed to resend OTP", { error: String(err), email });
-              });
-            }
-          }
+      if (method === "magic_link") {
+        const { token } = await verificationService.createMagicLink({
+          email,
+          userId: user.id,
+          method: "magic_link",
+          purpose: "signin",
+        });
+        const magicLinkUrl = `${envStore.FRONTEND_URL}/magic-link/${token}`;
+        await sendMagicLinkEmail(email, magicLinkUrl, "signin").catch((err) => {
+          logger.error("[Auth] Failed to resend magic link", { error: String(err), email });
+        });
+      } else {
+        await verificationService.createOtp({
+          email,
+          userId: user.id,
+          method: "otp",
+          purpose: "signin",
+        });
+        const code = await verificationService.getOtpCode(email);
+        if (code) {
+          await sendOtpEmail(email, code, "signin").catch((err) => {
+            logger.error("[Auth] Failed to resend OTP", { error: String(err), email });
+          });
         }
       }
 
       const expiresInSeconds = method === "magic_link" ? 900 : 600;
 
       sendSuccess(res, {
-        message: "If an account exists for this email, a new verification has been sent.",
+        message: "A new verification has been sent to your email.",
         expiresInSeconds,
         cooldownSeconds: 60,
       });

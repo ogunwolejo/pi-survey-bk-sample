@@ -30,7 +30,7 @@ export async function previewPrice(orderId: string): Promise<PriceBreakdown & { 
     where: { id: orderId },
     select: {
       quoteId: true,
-      propertyCounty: true,
+      propertyCountry: true,
       lotSizeAcres: true,
       lotShape: true,
       drivewayType: true,
@@ -55,7 +55,7 @@ export async function previewPrice(orderId: string): Promise<PriceBreakdown & { 
     return { ...saved, saved: true };
   }
 
-  const county = existing.propertyCounty?.toLowerCase();
+  const county = existing.propertyCountry?.toLowerCase();
   const basePrice = county ? (COUNTY_BASE_PRICES[county] ?? DEFAULT_BASE_PRICE) : DEFAULT_BASE_PRICE;
   const lineItems = buildDefaultLineItems(existing);
 

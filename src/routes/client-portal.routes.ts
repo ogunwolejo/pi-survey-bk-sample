@@ -2,8 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
 import rateLimit from "express-rate-limit";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { getDownloadPresignedUrl } from "../lib/s3";
 import { envStore } from "../env-store";
 import { prisma } from "../lib/prisma";
 import { optionalAuth } from "../middleware/auth.middleware";
@@ -15,8 +14,6 @@ import { sendEmail } from "../services/email.service";
 
 const router = Router();
 
-const s3 = new S3Client({ region: envStore.AWS_REGION });
-const S3_BUCKET = envStore.AWS_S3_BUCKET;
 
 // ---------------------------------------------------------------------------
 // Client-friendly order status mapping (omits internal statuses)
@@ -269,7 +266,7 @@ router.get("/orders", requireClientPortalAuth, async (_req: Request, res: Respon
         propertyCity: true,
         propertyState: true,
         propertyZip: true,
-        propertyCounty: true,
+        propertyCountry: true,
         deliveryPreference: true,
         createdAt: true,
         updatedAt: true,
@@ -317,7 +314,7 @@ router.get("/orders/:id", requireClientPortalAuth, async (req: Request, res: Res
         propertyCity: true,
         propertyState: true,
         propertyZip: true,
-        propertyCounty: true,
+        propertyCountry: true,
         pin: true,
         deliveryPreference: true,
         closingDate: true,
@@ -376,13 +373,7 @@ router.get(
       });
       if (!doc) throw new NotFoundError("Document not found");
 
-      const command = new GetObjectCommand({
-        Bucket: S3_BUCKET,
-        Key: doc.s3Key,
-        ResponseContentDisposition: `attachment; filename="${doc.filename}"`,
-      });
-
-      const url = await getSignedUrl(s3, command, { expiresIn: 3600 });
+      const url = await getDownloadPresignedUrl(doc.s3Key, doc.filename, 3600);
 
       sendSuccess(res, { url, filename: doc.filename, documentType: doc.documentType });
     } catch (error) {

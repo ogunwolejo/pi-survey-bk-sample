@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { QuoteStatus, OrderStatus, InvoiceStatus, SyncStatus, type PaymentTerms, type County, type PropertyType, type SurveyType, type LockedGates, type DeliveryPreference, type Priority, type Team } from "@prisma/client";
+import { QuoteStatus, OrderStatus, InvoiceStatus, SyncStatus, type PaymentTerms, type PropertyType, type SurveyType, type LockedGates, type DeliveryPreference, type Priority, type Team } from "@prisma/client";
 import type { Prisma } from "@prisma/client";
 import type { Server as SocketServer } from "socket.io";
 import { prisma } from "../lib/prisma";
@@ -16,14 +16,9 @@ import { emitDashboardEvent } from "../lib/socket-emitter";
 import { ROOM_PREFIXES } from "../lib/socket-rooms";
 import { getProposalData } from "../services/proposal.service";
 import { detectPaymentRequirement } from "../services/payment-detection.service";
-import { notifyHollyOrderCreated } from "../services/notification.service";
-import { fireUnifiedEvent, CustomerIoEventsNames } from "../services/customerio.service";
-import {
-  findOrCreateCustomer,
-  createInvoice,
-  sendInvoice,
-  getInvoicePaymentUrl,
-} from "../services/quickbooks.service";
+import { notifyOfficeManagersOrderCreated } from "../services/notification.service";
+import { cancelClientReminders, scheduleClientReminders } from "../workers/client-reminder.worker";
+import { createPaymentCheckout, getCheckoutUrl } from "../services/stripe-checkout.service";
 
 const router = Router();
 
@@ -105,7 +100,7 @@ router.get("/:token/payment-status", proposalGetRateLimit, async (req, res): Pro
     });
 
     if (unpaidInvoice && unpaidInvoice.quickbooksInvoiceId) {
-      const payNowUrl = await getInvoicePaymentUrl(unpaidInvoice.quickbooksInvoiceId);
+      const payNowUrl = await getCheckoutUrl(unpaidInvoice.quickbooksInvoiceId);
       sendSuccess(res, {
         status: "awaiting_payment" as const,
         payNowUrl,
@@ -240,25 +235,8 @@ router.post(
         proposalIo?.to(ROOM_PREFIXES.QUOTE(quote.id)).emit("quote:history:new", signAudit);
       }
 
-      fireUnifiedEvent({
-        contactId: quote.id,
-        identifyAttributes: {
-          email: quote.client.email,
-          first_name: quote.client.firstName,
-          last_name: quote.client.lastName,
-        },
-        unifiedEventName: CustomerIoEventsNames.PROPOSAL_SIGNED,
-        legacyEventName: CustomerIoEventsNames.QUOTE_PROPOSAL_SIGNED,
-        attributes: {
-          source_type: "quote",
-          source_id: quote.id,
-          source_number: quote.quoteNumber,
-          signer_name: body.signerName,
-          signer_email: body.signerEmail,
-          property_address: [quote.propertyAddressLine1, quote.propertyCity, quote.propertyState].filter(Boolean).join(", "),
-          amount: Number(quote.price).toFixed(2),
-        },
-      });
+      void cancelClientReminders("proposal", "quote", quote.id)
+        .catch((err: unknown) => logger.warn("Unable to cancel quote proposal reminders", { err, quoteId: quote.id }));
 
       const paymentRequired = resolvePaymentRequired(quote);
 
@@ -303,8 +281,8 @@ router.post(
           orderId: result.order.id,
         });
 
-        void notifyHollyOrderCreated(result.order, quote, io).catch((err) =>
-          logger.error("[Proposal] notifyHollyOrderCreated failed", {
+        void notifyOfficeManagersOrderCreated(result.order, quote, io).catch((err) =>
+          logger.error("[Proposal] notifyOfficeManagersOrderCreated failed", {
             error: err instanceof Error ? err.message : String(err),
             orderId: result.order.id,
           })
@@ -320,25 +298,12 @@ router.post(
 
       logger.info("Proposal signed, awaiting payment", { quoteId: quote.id });
 
-      fireUnifiedEvent({
-        contactId: quote.id,
-        identifyAttributes: {
-          email: quote.client.email,
-          first_name: quote.client.firstName,
-          last_name: quote.client.lastName,
-        },
-        unifiedEventName: CustomerIoEventsNames.PAYMENT_REMINDER_START,
-        attributes: {
-          source_type: "quote",
-          source_id: quote.id,
-          source_number: quote.quoteNumber,
-          client_name: `${quote.client.firstName} ${quote.client.lastName}`,
-          client_email: quote.client.email,
-          property_address: [quote.propertyAddressLine1, quote.propertyCity, quote.propertyState].filter(Boolean).join(", "),
-          amount: Number(quote.price).toFixed(2),
-          proposal_url: `${envStore.FRONTEND_URL}/proposal/${token}/pay`,
-        },
-      });
+      void scheduleClientReminders({
+        type: "payment", sourceType: "quote", sourceId: quote.id,
+        email: quote.client.email, firstName: quote.client.firstName,
+        sourceNumber: quote.quoteNumber,
+        url: `${envStore.FRONTEND_URL}/proposal/${token}/pay`,
+      }).catch((err: unknown) => logger.warn("Unable to schedule quote payment reminders", { err, quoteId: quote.id }));
 
       sendSuccess(res, {
         signed: true,
@@ -381,36 +346,29 @@ router.post(
 
       const amounts = calculateInvoiceAmounts(quote, body.paymentMethod, body.payFullWithDiscount);
 
-      let qbInvoiceId: string;
+      let stripeCheckoutSessionId: string;
       let payNowUrl: string;
 
       try {
-        const qbCustomerId = await findOrCreateCustomer(
-          quote.client.email,
-          `${quote.client.firstName} ${quote.client.lastName}`,
-        );
-
         const lineItems = buildQBLineItems(quote, amounts);
-        const qbInvoice = await createInvoice({
-          customerRef: qbCustomerId,
-          billEmail: quote.client.email,
+        const checkout = await createPaymentCheckout({
+          customerEmail: quote.client.email,
+          customerName: `${quote.client.firstName} ${quote.client.lastName}`,
           lineItems,
-          docNumber: quote.quoteNumber,
-          allowCreditCard: body.paymentMethod === "credit_card",
-          allowACH: body.paymentMethod === "ach",
+          paymentMethod: body.paymentMethod,
+          referenceNumber: quote.quoteNumber,
+          metadata: { sourceType: "quote", sourceId: quote.id },
         });
-
-        qbInvoiceId = qbInvoice.Id;
-        await sendInvoice(qbInvoiceId, quote.client.email);
-        payNowUrl = await getInvoicePaymentUrl(qbInvoiceId);
-      } catch (qbErr) {
-        logger.error("QuickBooks invoice creation failed", {
+        stripeCheckoutSessionId = checkout.id;
+        payNowUrl = checkout.url;
+      } catch (checkoutErr) {
+        logger.error("Stripe checkout creation failed", {
           quoteId: quote.id,
           clientId: quote.clientId,
           amount: amounts.totalAmount,
           paymentMethod: body.paymentMethod,
-          error: qbErr instanceof Error ? qbErr.message : String(qbErr),
-          stack: qbErr instanceof Error ? qbErr.stack : undefined,
+          error: checkoutErr instanceof Error ? checkoutErr.message : String(checkoutErr),
+          stack: checkoutErr instanceof Error ? checkoutErr.stack : undefined,
         });
 
         const io = req.app.get("io") as SocketServer | undefined;
@@ -420,7 +378,7 @@ router.post(
             quoteNumber: quote.quoteNumber,
             clientEmail: quote.client.email,
             amount: amounts.totalAmount,
-            error: qbErr instanceof Error ? qbErr.message : "Unknown error",
+            error: checkoutErr instanceof Error ? checkoutErr.message : "Unknown error",
           });
         }
 
@@ -433,7 +391,7 @@ router.post(
         return;
       }
 
-      const invoice = await createLocalInvoice(quote, amounts, qbInvoiceId);
+      const invoice = await createLocalInvoice(quote, amounts, stripeCheckoutSessionId);
 
       const invoiceAudit = await prisma.entityAuditLog.create({
         data: {
@@ -446,7 +404,7 @@ router.post(
           changes: {
             invoiceId: invoice.id,
             invoiceNumber: invoice.invoiceNumber,
-            qbInvoiceId: qbInvoiceId,
+            stripeCheckoutSessionId,
             totalAmount: amounts.totalAmount,
             paymentMethod: body.paymentMethod,
           } as Prisma.InputJsonValue,
@@ -467,11 +425,11 @@ router.post(
       logger.info("Invoice created for proposal", {
         quoteId: quote.id,
         invoiceId: invoice.id,
-        qbInvoiceId,
+        stripeCheckoutSessionId,
       });
 
       sendSuccess(res, {
-        quickbooksInvoiceId: qbInvoiceId,
+        stripeCheckoutSessionId,
         payNowUrl,
         invoice: {
           id: invoice.id,
@@ -578,7 +536,7 @@ interface QuoteForOrder {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty: string | null;
+  propertyCountry: string | null;
   propertyType: string | null;
   pin: string;
   additionalPins: string[];
@@ -623,7 +581,7 @@ async function createOrderFromProposal(token: string, quote: QuoteForOrder) {
           propertyCity: quote.propertyCity,
           propertyState: quote.propertyState,
           propertyZip: quote.propertyZip,
-          propertyCounty: quote.propertyCounty as County | null,
+          propertyCountry: quote.propertyCountry ?? null,
           propertyType: quote.propertyType as PropertyType | null,
           pin: quote.pin,
           additionalPins: quote.additionalPins,

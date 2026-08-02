@@ -18,7 +18,8 @@ vi.mock("../../lib/logger", () => ({
 }));
 
 vi.mock("../../env-store", () => ({
-  envStore: { SENDGRID_API_KEY: undefined, SENDGRID_FROM_EMAIL: undefined, GOOGLE_MAPS_API_KEY: undefined },
+  envStore: { RESEND_API_KEY: undefined, RESEND_FROM_EMAIL: undefined, GOOGLE_MAPS_API_KEY: undefined },
+  AppEnv: { LOCAL: "local", TEST: "test" },
 }));
 
 vi.mock("../site-access.service", () => ({
@@ -108,6 +109,17 @@ describe("getAvailableJobs", () => {
     const result = await getAvailableJobs("crew-1", new Date("2026-03-15"));
     expect(result).toHaveLength(1);
     expect(result[0]!.id).toBe("job-1");
+    expect(mockPrisma.job.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          OR: [
+            { fieldDate: { lte: new Date("2026-03-15") } },
+            { internalDueDate: { lt: new Date("2026-03-15") } },
+          ],
+          status: { in: ["assigned", "in_progress"] },
+        }),
+      }),
+    );
   });
 
   it("returns null distanceMiles when no reference point provided", async () => {

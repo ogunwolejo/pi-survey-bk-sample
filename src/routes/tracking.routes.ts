@@ -1,16 +1,11 @@
 import { Router, Request, Response } from "express";
-import { S3Client, GetObjectCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { envStore } from "../env-store";
+import { getDownloadPresignedUrl } from "../lib/s3";
 import { prisma } from "../lib/prisma";
 import { sendSuccess, sendError } from "../lib/response";
 import { NotFoundError } from "../lib/errors";
 import { orderLogger as logger } from "../lib/logger";
 
 const router = Router();
-
-const s3 = new S3Client({ region: envStore.AWS_REGION });
-const S3_BUCKET = envStore.AWS_S3_BUCKET;
 
 // GET /:trackingToken → public, no auth required
 // Returns delivery tracking info with timeline events and document download links
@@ -55,12 +50,7 @@ router.get("/:trackingToken", async (req: Request, res: Response) => {
     // Generate pre-signed download links for order documents
     const downloadLinks = await Promise.all(
       tracking.order.documentMetadata.map(async (doc) => {
-        const command = new GetObjectCommand({
-          Bucket: S3_BUCKET,
-          Key: doc.s3Key,
-          ResponseContentDisposition: `attachment; filename="${doc.filename}"`,
-        });
-        const url = await getSignedUrl(s3, command, { expiresIn: 3600 });
+        const url = await getDownloadPresignedUrl(doc.s3Key, doc.filename, 3600);
         return {
           id: doc.id,
           documentType: doc.documentType,

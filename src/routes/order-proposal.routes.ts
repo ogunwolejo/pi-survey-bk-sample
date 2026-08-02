@@ -24,18 +24,10 @@ import {
   loadAndValidateOrderToken,
 } from "../services/order-proposal.service";
 import { detectPaymentRequirement } from "../services/payment-detection.service";
-import {
-  fireUnifiedEvent,
-  CustomerIoEventsNames,
-} from "../services/customerio.service";
+import { cancelClientReminders, scheduleClientReminders } from "../workers/client-reminder.worker";
 import { notifyResearchLeader } from "../services/notification.service";
 import { tryTransitionToResearchQueued } from "../services/payment-gate.service";
-import {
-  findOrCreateCustomer,
-  createInvoice as createQBInvoice,
-  sendInvoice,
-  getInvoicePaymentUrl,
-} from "../services/quickbooks.service";
+import { createPaymentCheckout, getCheckoutUrl } from "../services/stripe-checkout.service";
 
 const CARD_FEE_RATE = 0.03;
 const EARLY_PAY_DISCOUNT_RATE = 0.05;
@@ -248,7 +240,7 @@ export function createOrderProposalRouter(io: SocketServer): Router {
           price: orderPrice,
           priceBreakdown: order.priceBreakdown,
           estimatedTimeframe: null,
-          county: order.propertyCounty,
+          country: order.propertyCountry,
         },
         client: {
           name: client
@@ -330,7 +322,7 @@ export function createOrderProposalRouter(io: SocketServer): Router {
       });
 
       if (unpaidInvoice && unpaidInvoice.quickbooksInvoiceId) {
-        const payNowUrl = await getInvoicePaymentUrl(unpaidInvoice.quickbooksInvoiceId);
+        const payNowUrl = await getCheckoutUrl(unpaidInvoice.quickbooksInvoiceId);
         sendSuccess(res, {
           status: "awaiting_payment" as const,
           payNowUrl,
@@ -481,58 +473,20 @@ export function createOrderProposalRouter(io: SocketServer): Router {
           io,
         });
 
+        void cancelClientReminders("proposal", "order", order.id)
+          .catch((err: unknown) => logger.warn("Unable to cancel order proposal reminders", { err, orderId: order.id }));
+
         const clientName = result.client
           ? `${result.client.firstName} ${result.client.lastName}`
           : body.signerName;
-        const propertyAddress = assembleAddress(
-          order.propertyAddressLine1,
-          order.propertyAddressLine2,
-          order.propertyCity,
-          order.propertyState,
-          order.propertyZip,
-        );
-
-        fireUnifiedEvent({
-          contactId: order.clientId ?? order.id,
-          identifyAttributes: {
-            email: body.signerEmail,
-            first_name: result.client?.firstName ?? "",
-            last_name: result.client?.lastName ?? "",
-          },
-          unifiedEventName: CustomerIoEventsNames.PROPOSAL_SIGNED,
-          legacyEventName: CustomerIoEventsNames.ORDER_PROPOSAL_SIGNED,
-          attributes: {
-            source_type: "order",
-            source_id: order.id,
-            source_number: order.orderNumber,
-            signer_name: body.signerName,
-            signer_email: body.signerEmail,
-            property_address: propertyAddress,
-            amount: String(Number(order.price)),
-          },
-        });
 
         if (paymentRequired) {
-          fireUnifiedEvent({
-            contactId: order.clientId ?? order.id,
-            identifyAttributes: {
-              email: body.signerEmail,
-              first_name: result.client?.firstName ?? "",
-              last_name: result.client?.lastName ?? "",
-            },
-            unifiedEventName: CustomerIoEventsNames.PAYMENT_REMINDER_START,
-            legacyEventName: CustomerIoEventsNames.ORDER_PAYMENT_REMINDER_START,
-            attributes: {
-              source_type: "order",
-              source_id: order.id,
-              source_number: order.orderNumber,
-              client_name: clientName,
-              client_email: body.signerEmail,
-              property_address: propertyAddress,
-              amount: String(Number(order.price)),
-              proposal_url: `${envStore.FRONTEND_URL}/order-proposal/${token}/pay`,
-            },
-          });
+          void scheduleClientReminders({
+            type: "payment", sourceType: "order", sourceId: order.id,
+            email: body.signerEmail, firstName: result.client?.firstName ?? body.signerName,
+            sourceNumber: order.orderNumber,
+            url: `${envStore.FRONTEND_URL}/order-proposal/${token}/pay`,
+          }).catch((err: unknown) => logger.warn("Unable to schedule order payment reminders", { err, orderId: order.id }));
         }
 
         if (!paymentRequired) {
@@ -641,11 +595,6 @@ export function createOrderProposalRouter(io: SocketServer): Router {
           ? `${client.firstName} ${client.lastName}`
           : "Client";
 
-        const qbCustomerRef = await findOrCreateCustomer(
-          clientEmail,
-          clientName,
-        );
-
         const lineItems: { description: string; amount: number }[] = [];
         if (amounts.discountAmount > 0) {
           lineItems.push({
@@ -669,16 +618,15 @@ export function createOrderProposalRouter(io: SocketServer): Router {
           });
         }
 
-        const qbInvoice = await createQBInvoice({
-          customerRef: qbCustomerRef,
-          billEmail: clientEmail,
+        const checkout = await createPaymentCheckout({
+          customerEmail: clientEmail,
+          customerName: clientName,
           lineItems,
-          allowCreditCard: body.paymentMethod === "credit_card",
-          allowACH: body.paymentMethod === "ach",
+          paymentMethod: body.paymentMethod,
+          referenceNumber: order.orderNumber,
+          metadata: { sourceType: "order", sourceId: order.id },
         });
-
-        await sendInvoice(qbInvoice.Id, clientEmail);
-        const payNowUrl = await getInvoicePaymentUrl(qbInvoice.Id);
+        const payNowUrl = checkout.url;
 
         const invoiceNumber = await getNextSequence("INV");
         const today = new Date();
@@ -703,7 +651,7 @@ export function createOrderProposalRouter(io: SocketServer): Router {
             totalAmount: amounts.totalAmount,
             amountPaid: 0,
             balanceDue: amounts.totalAmount,
-            quickbooksInvoiceId: qbInvoice.Id,
+            quickbooksInvoiceId: checkout.id,
             syncStatus: SyncStatus.synced,
             notes: `Auto-created for order proposal ${order.orderNumber}`,
             invoiceLineItems: {
@@ -722,13 +670,13 @@ export function createOrderProposalRouter(io: SocketServer): Router {
         logger.info("Order proposal invoice created", {
           orderId: order.id,
           invoiceId: localInvoice.id,
-          qbInvoiceId: qbInvoice.Id,
+          stripeCheckoutSessionId: checkout.id,
         });
 
         sendSuccess(
           res,
           {
-            quickbooksInvoiceId: qbInvoice.Id,
+            stripeCheckoutSessionId: checkout.id,
             payNowUrl,
             invoice: {
               id: localInvoice.id,
