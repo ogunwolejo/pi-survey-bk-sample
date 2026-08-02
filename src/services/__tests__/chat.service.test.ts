@@ -14,6 +14,7 @@ vi.mock("../../lib/prisma", () => ({
       findUnique: vi.fn(),
     },
     notification: {
+      create: vi.fn(),
       createMany: vi.fn(),
     },
   },
@@ -270,7 +271,11 @@ describe("postMessage", () => {
     mockPrisma.user.findMany.mockResolvedValue([
       { id: "user-2", name: "Admin User" },
     ] as never);
-    mockPrisma.notification.createMany.mockResolvedValue({ count: 1 } as never);
+    mockPrisma.notification.create.mockResolvedValue({
+      id: "notification-1",
+      userId: "user-bob",
+      type: "chat_mention",
+    } as never);
 
     const result = await postMessage(
       ChatEntityType.order, "ord-1", "user-1", "Hello @Admin User", ["user-2"]
@@ -305,26 +310,41 @@ describe("postMessage", () => {
       ChatEntityType.order, "ord-1", "user-alice", "Hey @Bob", ["user-bob"]
     );
 
-    expect(mockPrisma.notification.createMany).toHaveBeenCalledWith({
-      data: [
-        expect.objectContaining({
-          userId: "user-bob",
-          type: "chat_mention",
-          title: "Alice mentioned you",
-        }),
-      ],
+    expect(mockPrisma.notification.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        userId: "user-bob",
+        type: "chat_mention",
+        title: "Alice mentioned you",
+      }),
     });
   });
 
-  it("filters out 'everyone' from mention processing — no notifications created", async () => {
+  it("notifies every active user except the author when @everyone is selected", async () => {
     mockPrisma.chatMessage.create.mockResolvedValue({ id: "msg-1" } as never);
     mockPrisma.user.findUnique.mockResolvedValue({ name: "Poster" } as never);
+    mockPrisma.user.findMany.mockResolvedValue([
+      { id: "user-2", role: "office_manager" },
+      { id: "user-3", role: "pls_reviewer" },
+    ] as never);
+    mockPrisma.notification.create
+      .mockResolvedValueOnce({ id: "notification-2", userId: "user-2" } as never)
+      .mockResolvedValueOnce({ id: "notification-3", userId: "user-3" } as never);
+
+    const mockEmit = vi.fn();
+    const mockTo = vi.fn().mockReturnValue({ emit: mockEmit });
+    const mockIo = { to: mockTo } as unknown as import("socket.io").Server;
 
     await postMessage(
-      ChatEntityType.order, "ord-1", "user-1", "Hello @everyone", ["everyone"]
+      ChatEntityType.order, "ord-1", "user-1", "Hello @everyone", ["everyone"], mockIo,
     );
 
-    expect(mockPrisma.notification.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.user.findMany).toHaveBeenCalledWith({
+      where: { isActive: true, id: { not: "user-1" } },
+      select: { id: true, role: true },
+    });
+    expect(mockPrisma.notification.create).toHaveBeenCalledTimes(2);
+    expect(mockTo).toHaveBeenCalledWith("user:user-2");
+    expect(mockTo).toHaveBeenCalledWith("user:user-3");
   });
 
   it("emits chat:message:new to the entity chat room", async () => {
@@ -352,7 +372,7 @@ describe("postMessage", () => {
       ChatEntityType.order, "ord-1", "user-1", "No mentions here", []
     );
 
-    expect(mockPrisma.notification.createMany).not.toHaveBeenCalled();
+    expect(mockPrisma.notification.create).not.toHaveBeenCalled();
   });
 });
 

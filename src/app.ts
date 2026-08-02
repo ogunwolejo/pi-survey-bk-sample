@@ -36,7 +36,6 @@ import { createCrewRouter } from "./routes/crew.routes";
 import { createWebhookRouter } from "./routes/webhook.routes";
 import { createQuoteActivityRouter } from "./routes/quote-activity.routes";
 import { createOrderActivityRouter } from "./routes/order-activity.routes";
-import quickbooksRoutes from "./routes/quickbooks.routes";
 import proposalRoutes from "./routes/proposal.routes";
 import { createOrderProposalRouter } from "./routes/order-proposal.routes";
 import { createRouteRouter } from "./routes/route.routes";
@@ -180,7 +179,6 @@ export function createApp(io: SocketServer) {
   app.use("/api/client-portal", clientPortalRoutes);
   app.use("/api/crews", createCrewRouter(io));
   app.use("/api/webhooks", createWebhookRouter(io));
-  app.use("/api/quickbooks", quickbooksRoutes);
   app.use("/api/proposal", proposalRoutes);
   app.use("/api/order-proposals", createOrderProposalRouter(io));
 

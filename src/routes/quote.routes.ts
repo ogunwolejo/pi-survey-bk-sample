@@ -22,7 +22,7 @@ import * as quoteResearch from "../services/quote-research.service";
 import * as quoteRushFee from "../services/quote-rush-fee.service";
 import * as quoteAlta from "../services/quote-alta.service";
 import * as quotePricing from "../services/quote-pricing.service";
-import { CustomerIoEventsNames, identifyAndTrackEvent } from "../services/customerio.service";
+import { cancelFormAbandonmentReminders, scheduleFormAbandonmentReminders } from "../workers/form-abandonment.worker";
 import { detectPaymentRequirement } from "../services/payment-detection.service";
 import { emitDashboardEvent } from "../lib/socket-emitter";
 import { notifyResearchLeader, notifyAdminsQuoteNew } from "../services/notification.service";
@@ -34,8 +34,6 @@ import { envStore } from "../env-store";
 const router = Router();
 
 // ─── Shared constants & schema fragments ─────────────────────────────────────
-
-const COUNTY_VALUES = ["cook", "dupage", "will", "kane", "lake", "mchenry", "kendall", "dekalb", "kankakee", "iroquois", "lasalle", "grundy"] as const;
 
 const QUOTE_CUSTOMER_TYPE_VALUES = ["attorney_law_office", "individual_homeowner", "realtor", "title_company", "engineering_construction", "architecture_firm", "government_municipality", "other"] as const;
 
@@ -56,8 +54,8 @@ function billingAddressRefinement(data: Record<string, unknown>, ctx: z.Refineme
     if (!data.billingCity || (data.billingCity as string).length < 1) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Billing city is required", path: ["billingCity"] });
     }
-    if (!data.billingState || (data.billingState as string).length !== 2) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Billing state must be 2 characters", path: ["billingState"] });
+    if (!data.billingState || (data.billingState as string).trim().length < 1) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Billing state is required", path: ["billingState"] });
     }
     if (!data.billingZip || (data.billingZip as string).length < 5) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Billing ZIP must be at least 5 characters", path: ["billingZip"] });
@@ -76,7 +74,7 @@ const listQuerySchema = z.object({
   survey_type: z.string().optional(),
   source: z.string().optional(),
   team: z.enum(["residential", "public"]).optional(),
-  county: z.string().optional(),
+  country: z.string().optional(),
   customer_type: z.string().optional(),
   property_type: z.string().optional(),
 });
@@ -87,9 +85,9 @@ const createQuoteBase = z.object({
   propertyAddressLine1: z.string().min(1),
   propertyAddressLine2: z.string().optional(),
   propertyCity: z.string().min(1),
-  propertyState: z.string().length(2),
+  propertyState: z.string().trim().min(1),
   propertyZip: z.string().min(5),
-  propertyCounty: z.enum(COUNTY_VALUES),
+  propertyCountry: z.string().trim().min(1).optional(),
   pin: z.string().min(1),
   additionalPins: z.array(z.string()).default([]),
   surveyType: z.enum(["boundary", "alta", "condominium", "topography", "other"]),
@@ -209,7 +207,7 @@ router.get(
         ...(q.status ? { status: q.status } : {}),
         ...(q.survey_type ? { surveyType: q.survey_type } : {}),
         ...(q.source ? { source: q.source } : {}),
-        ...(q.county ? { propertyCounty: { in: q.county.split(",") } } : {}),
+        ...(q.country ? { propertyCountry: { in: q.country.split(",") } } : {}),
         ...(q.customer_type ? { customerType: { in: q.customer_type.split(",") } } : {}),
         ...(q.property_type ? { propertyType: { in: q.property_type.split(",") } } : {}),
         ...(q.date_from || q.date_to
@@ -488,7 +486,7 @@ router.put(
               propertyCity: quote.propertyCity,
               propertyState: quote.propertyState,
               propertyZip: quote.propertyZip,
-              propertyCounty: quote.propertyCounty,
+              propertyCountry: quote.propertyCountry,
               pin: quote.pin,
               additionalPins: quote.additionalPins,
               surveyType: quote.surveyType!,
@@ -1047,9 +1045,9 @@ const quoteRequestSchema = z.object({
   propertyAddressLine1: z.string().min(1),
   propertyAddressLine2: z.string().optional(),
   propertyCity: z.string().min(1),
-  propertyState: z.string().length(2),
+  propertyState: z.string().trim().min(1),
   propertyZip: z.string().min(5),
-  propertyCounty: z.enum(COUNTY_VALUES),
+  propertyCountry: z.string().trim().min(1),
   pin: z.string().min(1),
   additionalPins: z.array(z.string()).default([]),
 
@@ -1146,9 +1144,9 @@ const finalizeDraftSchema = z.object({
   propertyAddressLine1: z.string().min(1),
   propertyAddressLine2: z.string().optional(),
   propertyCity: z.string().min(1),
-  propertyState: z.string().length(2),
+  propertyState: z.string().trim().min(1),
   propertyZip: z.string().min(5),
-  propertyCounty: z.enum(COUNTY_VALUES),
+  propertyCountry: z.string().trim().min(1),
   pin: z.string().min(1),
   additionalPins: z.array(z.string()).default([]),
   surveyType: z.enum(["boundary", "alta", "condominium", "topography", "other"]),
@@ -1191,16 +1189,8 @@ publicQuoteRequestRouter.post(
 
       const typedQuote = quote as { id: string; quoteNumber: string; status: string; clientId: string };
 
-      identifyAndTrackEvent(
-        typedQuote.id,
-        { email: body.email, first_name: body.firstName, last_name: body.lastName },
-        CustomerIoEventsNames.QUOTE_FORM_STARTED,
-        {
-          quote_id: typedQuote.id,
-          quote_number: typedQuote.quoteNumber,
-          form_resume_url: `${envStore.FRONTEND_URL}/request-quote?resume=${typedQuote.id}`,
-        },
-      ).catch((err) => logger.warn("CustomerIO quote_form_started failed", { err }));
+      scheduleFormAbandonmentReminders({ formType: "quote", draftId: typedQuote.id, email: body.email, firstName: body.firstName, resumeUrl: `${envStore.FRONTEND_URL}/request-quote?resume=${typedQuote.id}` })
+        .catch((err) => logger.warn("Unable to schedule quote form reminders", { err }));
 
       logger.info("Draft quote created from public form", {
         quoteId: typedQuote.id,
@@ -1242,7 +1232,7 @@ publicQuoteRequestRouter.get(
           propertyCity: true,
           propertyState: true,
           propertyZip: true,
-          propertyCounty: true,
+          propertyCountry: true,
           pin: true,
           client: {
             select: {
@@ -1278,7 +1268,7 @@ publicQuoteRequestRouter.get(
         propertyCity: quote.propertyCity,
         propertyState: quote.propertyState,
         propertyZip: quote.propertyZip,
-        propertyCounty: quote.propertyCounty,
+        propertyCountry: quote.propertyCountry,
         pin: quote.pin,
         email: quote.client?.email,
         firstName: quote.client?.firstName ?? "",
@@ -1322,12 +1312,7 @@ publicQuoteRequestRouter.put(
         status: typedQuote.status,
       });
 
-      identifyAndTrackEvent(
-        typedQuote.id,
-        { email: typedQuote.client.email, first_name: typedQuote.client.firstName, last_name: typedQuote.client.lastName },
-        CustomerIoEventsNames.QUOTE_FORM_COMPLETED,
-        { quote_id: typedQuote.id, quote_number: typedQuote.quoteNumber },
-      ).catch((err: unknown) => logger.warn("CustomerIO quote_form_completed failed", { err }));
+      void cancelFormAbandonmentReminders("quote", typedQuote.id);
 
       const clientName = `${typedQuote.client.firstName} ${typedQuote.client.lastName}`;
       notifyAdminsQuoteNew(typedQuote, clientName, io).catch(() => {});
@@ -1365,7 +1350,7 @@ publicQuoteRequestRouter.post(
           propertyCity: body.propertyCity,
           propertyState: body.propertyState,
           propertyZip: body.propertyZip,
-          propertyCounty: body.propertyCounty,
+          propertyCountry: body.propertyCountry,
           pin: body.pin,
           additionalPins: body.additionalPins,
           surveyType: body.surveyType,
@@ -1469,7 +1454,7 @@ quoteTokenRouter.get("/:token", async (req, res) => {
         propertyCity: quote.propertyCity,
         propertyState: quote.propertyState,
         propertyZip: quote.propertyZip,
-        propertyCounty: quote.propertyCounty,
+        propertyCountry: quote.propertyCountry,
         pin: quote.pin,
         client: quote.client,
       },

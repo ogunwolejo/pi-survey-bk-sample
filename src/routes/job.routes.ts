@@ -1,9 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
-import { JobStatus, DeliveryChecklistStatus, DeliveryTrackingStatus, StakingRequestStatus, FileCategory, UserRole, Prisma } from "@prisma/client";
+import { JobStatus, DeliveryChecklistStatus, DeliveryTrackingStatus, ShippingTaskStatus, StakingRequestStatus, FileCategory, UserRole, Prisma } from "@prisma/client";
 import type { Server as SocketServer } from "socket.io";
 import archiver from "archiver";
-import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { prisma } from "../lib/prisma";
 import { withTransaction } from "../lib/transaction";
 import { canTransition } from "../lib/status-engine";
@@ -14,8 +13,7 @@ import { requireAuth } from "../middleware/auth.middleware";
 import { requireRole } from "../middleware/rbac.middleware";
 import { teamFilterMiddleware, getTeamFilter } from "../middleware/team-filter.middleware";
 import { validateBody, validateQuery } from "../middleware/validate.middleware";
-import { generateS3Key, getUploadPresignedUrl, getDownloadPresignedUrl } from "../lib/s3";
-import { envStore } from "../env-store";
+import { downloadFile, generateS3Key, getUploadPresignedUrl, getDownloadPresignedUrl } from "../lib/s3";
 import { createSystemEvent } from "../services/job-chat.service";
 import { hasOpenCriticalFlags } from "../services/job-issue-flag.service";
 import { ROOM_PREFIXES } from "../lib/socket-rooms";
@@ -87,6 +85,68 @@ const stakingRespondSchema = z.object({
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 type DeliveryMethod = "pdf_only" | "pdf_usps" | "pdf_fedex";
+
+/** Queue physical deliveries as soon as field work is complete. Drafting and
+ * PLS review still continue independently; shipping cannot be marked shipped
+ * until the final deliverable and payment requirements are satisfied. */
+async function queuePhysicalShippingTask(
+  tx: Prisma.TransactionClient,
+  job: {
+    id: string;
+    orderId: string;
+    order: {
+      deliveryPreference: string | null;
+      balanceRemaining: unknown;
+      propertyAddressLine1: string | null;
+      propertyCity: string | null;
+      propertyState: string | null;
+      propertyZip: string | null;
+      client: {
+        id: string; firstName: string; lastName: string; addressLine1: string | null; addressLine2: string | null;
+        city: string | null; state: string | null; zipCode: string | null;
+        clientDeliveryPreferences: {
+          mailingAddressLine1: string | null; mailingAddressLine2: string | null; mailingCity: string | null;
+          mailingState: string | null; mailingZip: string | null; chargeForShipping: boolean;
+          includePhysicalInvoice: boolean;
+        } | null;
+      } | null;
+    } | null;
+  },
+): Promise<void> {
+  const method = job.order?.deliveryPreference;
+  const deliveryMethod: DeliveryMethod = (method as DeliveryMethod | null) ?? "pdf_only";
+  if (!job.order?.client) return;
+  const existing = await tx.shippingTask.findFirst({ where: { jobId: job.id } });
+  if (existing) return;
+
+  const client = job.order.client;
+  const preference = client.clientDeliveryPreferences;
+  const shippingFee = preference?.chargeForShipping ? 25 : 0;
+  const paymentRequired = Number(job.order.balanceRemaining) + shippingFee > 0;
+  await tx.shippingTask.create({
+    data: {
+      jobId: job.id,
+      orderId: job.orderId,
+      clientId: client.id,
+      status: ShippingTaskStatus.pending,
+      deliveryMethod,
+      carrier: deliveryMethod === "pdf_fedex" ? "fedex" : "usps",
+      recipientName: `${client.firstName} ${client.lastName}`,
+      mailingAddressLine1: preference?.mailingAddressLine1 ?? client.addressLine1 ?? job.order.propertyAddressLine1 ?? "Address required",
+      mailingAddressLine2: preference?.mailingAddressLine2 ?? client.addressLine2,
+      mailingCity: preference?.mailingCity ?? client.city ?? job.order.propertyCity ?? "",
+      mailingState: preference?.mailingState ?? client.state ?? job.order.propertyState ?? "",
+      mailingZip: preference?.mailingZip ?? client.zipCode ?? job.order.propertyZip ?? "",
+      chargeForShipping: preference?.chargeForShipping ?? false,
+      shippingFee,
+      paymentRequired,
+      includePhysicalInvoice: preference?.includePhysicalInvoice ?? false,
+      notes: preference?.mailingAddressLine1 || client.addressLine1
+        ? null
+        : "Confirm mailing address before shipping.",
+    },
+  });
+}
 
 function buildChecklistItems(method: DeliveryMethod): Array<{
   stepKey: string;
@@ -445,11 +505,20 @@ router.post(
 router.put("/:id/status", requireAuth, validateBody(statusUpdateSchema), async (req, res) => {
   try {
     const body = req.body as z.infer<typeof statusUpdateSchema>;
+    if (body.status === JobStatus.complete) {
+      throw new ValidationError("Jobs can only be completed from the Shipping route after payment verification");
+    }
 
     const job = await prisma.job.findFirst({
       where: { id: req.params["id"]!, deletedAt: null },
       include: {
-        order: { select: { deliveryPreference: true } },
+        order: { select: {
+          deliveryPreference: true, balanceRemaining: true, propertyAddressLine1: true, propertyCity: true, propertyState: true, propertyZip: true,
+          client: { select: {
+            id: true, firstName: true, lastName: true, addressLine1: true, addressLine2: true, city: true, state: true, zipCode: true,
+            clientDeliveryPreferences: { select: { mailingAddressLine1: true, mailingAddressLine2: true, mailingCity: true, mailingState: true, mailingZip: true, chargeForShipping: true, includePhysicalInvoice: true } },
+          } },
+        } },
       },
     });
     if (!job) throw new NotFoundError("Job not found");
@@ -501,6 +570,10 @@ router.put("/:id/status", requireAuth, validateBody(statusUpdateSchema), async (
             status: DeliveryTrackingStatus.preparing,
           },
         });
+      }
+
+      if (body.status === JobStatus.field_complete) {
+        await queuePhysicalShippingTask(tx, job);
       }
 
       return updated;
@@ -743,8 +816,6 @@ router.post("/:id/files/download", requireAuth, async (req, res) => {
 
     if (files.length === 0) { sendError(res, new NotFoundError("No files found")); return; }
 
-    const s3 = new S3Client({ region: envStore.AWS_REGION });
-
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", `attachment; filename="${job.jobNumber}-files.zip"`);
 
@@ -752,13 +823,7 @@ router.post("/:id/files/download", requireAuth, async (req, res) => {
     archive.pipe(res);
 
     for (const file of files) {
-      const obj = await s3.send(new GetObjectCommand({ Bucket: envStore.AWS_S3_BUCKET, Key: file.s3Key }));
-      if (obj.Body) {
-        // S3 SDK v3 returns a web ReadableStream; archiver needs a Node.js Readable
-        const { Readable } = await import("stream");
-        const nodeStream = Readable.from(obj.Body as AsyncIterable<Uint8Array>);
-        archive.append(nodeStream, { name: file.filename });
-      }
+      archive.append(await downloadFile(file.s3Key), { name: file.filename });
     }
 
     await archive.finalize();
@@ -837,7 +902,13 @@ router.post("/:id/transition", requireAuth, validateBody(transitionSchema), asyn
     const job = await prisma.job.findFirst({
       where: { id: req.params["id"]!, deletedAt: null },
       include: {
-        order: { select: { deliveryPreference: true } },
+        order: { select: {
+          deliveryPreference: true, balanceRemaining: true, propertyAddressLine1: true, propertyCity: true, propertyState: true, propertyZip: true,
+          client: { select: {
+            id: true, firstName: true, lastName: true, addressLine1: true, addressLine2: true, city: true, state: true, zipCode: true,
+            clientDeliveryPreferences: { select: { mailingAddressLine1: true, mailingAddressLine2: true, mailingCity: true, mailingState: true, mailingZip: true, chargeForShipping: true, includePhysicalInvoice: true } },
+          } },
+        } },
         claimedBy: { select: { id: true } },
       },
     });
@@ -916,6 +987,10 @@ router.post("/:id/transition", requireAuth, validateBody(transitionSchema), asyn
             status: DeliveryTrackingStatus.preparing,
           },
         });
+      }
+
+      if (toStatus === JobStatus.field_complete || toStatus === JobStatus.ready_for_delivery) {
+        await queuePhysicalShippingTask(tx, job);
       }
 
       return updated;
@@ -1031,6 +1106,7 @@ router.get("/:id/payments", requireAuth, async (req, res) => {
                 paymentNumber: true,
                 paymentDate: true,
                 amount: true,
+                baseAmount: true,
                 paymentMethod: true,
                 cardBrand: true,
                 cardLastFour: true,
@@ -1053,7 +1129,15 @@ router.get("/:id/payments", requireAuth, async (req, res) => {
     const eligibility = await canCollectPayment(order.id);
 
     const price = Number(order.price ?? 0);
-    const balanceRemaining = Number(order.balanceRemaining);
+    const amountPaid = Math.min(
+      price,
+      Math.round(
+        order.payments
+          .filter((payment) => payment.status === "completed")
+          .reduce((total, payment) => total + Number(payment.baseAmount ?? payment.amount), 0) * 100,
+      ) / 100,
+    );
+    const balanceRemaining = Math.max(0, Math.round((price - amountPaid) * 100) / 100);
 
     sendSuccess(res, {
       jobId: job.id,
@@ -1061,9 +1145,9 @@ router.get("/:id/payments", requireAuth, async (req, res) => {
       orderId: order.id,
       orderNumber: order.orderNumber,
       price,
-      amountPaid: Number(order.amountPaid),
+      amountPaid,
       balanceRemaining,
-      fullyPaid: balanceRemaining <= 0 && price > 0,
+      fullyPaid: amountPaid >= price && price > 0,
       canCollectPayment: eligibility.eligible,
       payments: order.payments.map((p) => ({
         ...p,

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import type { Server as SocketServer } from "socket.io";
-import { OrderStatus, JobStatus, AuditSource, CustomerType, ChatEntityType, type County } from "@prisma/client";
+import { OrderStatus, JobStatus, AuditSource, CustomerType, ChatEntityType } from "@prisma/client";
 import { createSystemEvent as createChatSystemEvent } from "../services/chat.service";
 import { prisma } from "../lib/prisma";
 import { requireAuth, optionalAuth } from "../middleware/auth.middleware";
@@ -127,7 +127,7 @@ const listQuerySchema = z.object({
   date_to: z.string().optional(),
   due_date_from: z.string().optional(),
   due_date_to: z.string().optional(),
-  county: z.string().optional(),
+  country: z.string().optional(),
   survey_type: z.string().optional(),
   payment_status: z.string().optional(),
   team: z.enum(["residential", "public"]).optional(),
@@ -146,9 +146,9 @@ const createOrderSchema = z.object({
   propertyAddressLine1: z.string().min(1),
   propertyAddressLine2: z.string().optional(),
   propertyCity: z.string().min(1),
-  propertyState: z.string().length(2),
+  propertyState: z.string().trim().min(1),
   propertyZip: z.string().min(5),
-  propertyCounty: z.string().min(1),
+  propertyCountry: z.string().min(1),
   pin: z.string().min(1),
   additionalPins: z.array(z.string()).default([]),
   propertyType: z
@@ -305,7 +305,7 @@ router.get(
         deletedAt: null,
         ...(teamFilter.team ? { team: teamFilter.team } : {}),
         ...(q.status ? { status: q.status } : {}),
-        ...(q.county ? { propertyCounty: { contains: q.county, mode: "insensitive" } } : {}),
+        ...(q.country ? { propertyCountry: { contains: q.country, mode: "insensitive" } } : {}),
         ...(q.survey_type ? { surveyType: q.survey_type } : {}),
         ...(q.search
           ? {
@@ -313,7 +313,7 @@ router.get(
                 { orderNumber: { contains: q.search, mode: "insensitive" } },
                 { propertyAddressLine1: { contains: q.search, mode: "insensitive" } },
                 { propertyCity: { contains: q.search, mode: "insensitive" } },
-                { propertyCounty: { contains: q.search, mode: "insensitive" } },
+                { propertyCountry: { contains: q.search, mode: "insensitive" } },
                 {
                   client: {
                     OR: [
@@ -501,7 +501,7 @@ router.post(
           propertyCity: body.propertyCity,
           propertyState: body.propertyState,
           propertyZip: body.propertyZip,
-          propertyCounty: body.propertyCounty as County | undefined,
+          propertyCountry: body.propertyCountry ?? undefined,
           pin: body.pin,
           additionalPins: body.additionalPins,
           propertyType: body.propertyType,
@@ -559,7 +559,7 @@ router.post(
           propertyCity: order.propertyCity ?? "",
           propertyState: order.propertyState ?? "",
           propertyZip: order.propertyZip ?? "",
-          propertyCounty: order.propertyCounty ?? undefined,
+          propertyCountry: order.propertyCountry ?? undefined,
           pin: order.pin ?? "",
           closingDate: order.closingDate,
           deliveryPreference: order.deliveryPreference,
@@ -625,7 +625,7 @@ router.put(
           ...(body.propertyCity !== undefined ? { propertyCity: body.propertyCity } : {}),
           ...(body.propertyState !== undefined ? { propertyState: body.propertyState } : {}),
           ...(body.propertyZip !== undefined ? { propertyZip: body.propertyZip } : {}),
-          ...(body.propertyCounty !== undefined ? { propertyCounty: body.propertyCounty as County } : {}),
+          ...(body.propertyCountry !== undefined ? { propertyCountry: body.propertyCountry } : {}),
           ...(body.pin !== undefined ? { pin: body.pin } : {}),
           ...(body.additionalPins !== undefined ? { additionalPins: body.additionalPins } : {}),
           ...(body.propertyType !== undefined ? { propertyType: body.propertyType } : {}),
@@ -768,7 +768,7 @@ router.put(
               propertyCity: order.propertyCity,
               propertyState: order.propertyState,
               propertyZip: order.propertyZip,
-              propertyCounty: order.propertyCounty,
+              propertyCountry: order.propertyCountry,
               pin: order.pin,
               additionalPins: order.additionalPins ?? [],
               propertyLat: order.pinLatitude,
@@ -1514,6 +1514,7 @@ router.get("/:id/payments", requireAuth, async (req, res) => {
             paymentNumber: true,
             paymentDate: true,
             amount: true,
+            baseAmount: true,
             paymentMethod: true,
             cardBrand: true,
             cardLastFour: true,
@@ -1533,15 +1534,26 @@ router.get("/:id/payments", requireAuth, async (req, res) => {
     const eligibility = await canCollectPayment(order.id);
 
     const price = Number(order.price ?? 0);
-    const balanceRemaining = Number(order.balanceRemaining);
+    // Processing fees are charged by Stripe but never count toward the survey
+    // price. Derive the summary from completed payment records to keep legacy
+    // orders accurate as well.
+    const amountPaid = Math.min(
+      price,
+      Math.round(
+        order.payments
+          .filter((payment) => payment.status === "completed")
+          .reduce((total, payment) => total + Number(payment.baseAmount ?? payment.amount), 0) * 100,
+      ) / 100,
+    );
+    const balanceRemaining = Math.max(0, Math.round((price - amountPaid) * 100) / 100);
 
     sendSuccess(res, {
       orderId: order.id,
       orderNumber: order.orderNumber,
       price,
-      amountPaid: Number(order.amountPaid),
+      amountPaid,
       balanceRemaining,
-      fullyPaid: balanceRemaining <= 0 && price > 0,
+      fullyPaid: amountPaid >= price && price > 0,
       canCollectPayment: eligibility.eligible,
       payments: order.payments.map((p) => ({
         ...p,

@@ -19,7 +19,7 @@ import {
   emitDashboardEvent,
 } from "../lib/socket-emitter";
 import { AppError, NotFoundError } from "../lib/errors";
-import { getInvoicePdf } from "../services/quickbooks.service";
+import { createPaymentCheckout, getCheckoutUrl } from "../services/stripe-checkout.service";
 import type { Server as SocketServer } from "socket.io";
 
 const router = Router();
@@ -34,7 +34,7 @@ const listQuerySchema = z.object({
     .enum(["credit_card", "ach", "check", "cash", "other"])
     .optional(),
   status: z.string().optional(),
-  source: z.enum(["quickbooks_payments", "manual"]).optional(),
+  source: z.enum(["stripe", "quickbooks_payments", "manual"]).optional(),
   date_from: z.string().optional(),
   date_to: z.string().optional(),
   entity_type: z.enum(["quote", "order", "job"]).optional(),
@@ -55,6 +55,7 @@ const collectQBSchema = z.object({
   orderId: z.string().uuid(),
   jobId: z.string().uuid().nullable().optional(),
   amount: z.number().positive(),
+  paymentMethod: z.enum(["credit_card", "ach"]).default("credit_card"),
 }).merge(paymentBreakdownSchema);
 
 const collectCheckSchema = z.object({
@@ -164,10 +165,10 @@ router.get("/:id", requireAuth, async (req, res) => {
   }
 });
 
-// ─── POST /collect/quickbooks ─────────────────────────────────────────────────
+// ─── POST /collect/stripe ────────────────────────────────────────────────────
 
 router.post(
-  "/collect/quickbooks",
+  "/collect/stripe",
   requireAuth,
   validateBody(collectQBSchema),
   async (req, res) => {
@@ -193,9 +194,23 @@ router.post(
         actionType: "collection_initiated",
         entityType: "order",
         entityId: body.orderId,
-        metadata: { method: "quickbooks", amount: body.amount },
+        metadata: { method: "stripe", amount: body.amount },
         ipAddress: getIpAddress(req),
         userAgent: getUserAgent(req),
+      });
+
+      const order = await prisma.order.findUnique({
+        where: { id: body.orderId },
+        include: { client: { select: { email: true, firstName: true, lastName: true } } },
+      });
+      if (!order?.client?.email) throw new NotFoundError("Order client email not found");
+      const checkout = await createPaymentCheckout({
+        customerEmail: order.client.email,
+        customerName: `${order.client.firstName} ${order.client.lastName}`,
+        lineItems: [{ description: `Pi Surveying payment — ${order.orderNumber}`, amount: body.amount }],
+        paymentMethod: body.paymentMethod,
+        referenceNumber: order.orderNumber,
+        metadata: { sourceType: "order", sourceId: order.id, collection: "internal" },
       });
 
       const result = await createPayment({
@@ -206,10 +221,11 @@ router.post(
         taxAmount: body.taxAmount,
         processingFee: body.processingFee,
         convenienceFee: body.convenienceFee,
-        paymentMethod: "credit_card",
-        paymentSource: "quickbooks_payments",
+        paymentMethod: body.paymentMethod,
+        paymentSource: "stripe",
         paymentType: body.paymentType ?? "deposit",
         status: "pending",
+        transactionId: checkout.id,
         notes: body.notes,
         recordedBy: user.userId,
       });
@@ -219,6 +235,12 @@ router.post(
         paymentNumber: result.payment.paymentNumber,
         amount: body.amount,
         status: "pending",
+        checkoutUrl: checkout.url,
+        invoiceId: result.payment.id,
+        invoiceNumber: result.payment.paymentNumber,
+        stripeCheckoutSessionId: checkout.id,
+        paymentUrl: checkout.url,
+        reused: false,
       });
     } catch (err) {
       sendError(res, err);
@@ -226,10 +248,10 @@ router.post(
   },
 );
 
-// ─── POST /collect/quickbooks/email ───────────────────────────────────────────
+// ─── POST /collect/stripe/email ───────────────────────────────────────────────
 
 router.post(
-  "/collect/quickbooks/email",
+  "/collect/stripe/email",
   requireAuth,
   validateBody(sendEmailSchema),
   async (req, res) => {
@@ -240,10 +262,10 @@ router.post(
         select: { quickbooksInvoiceId: true },
       });
       if (!invoice?.quickbooksInvoiceId) {
-        throw new NotFoundError("Invoice not found or has no QuickBooks invoice");
+        throw new NotFoundError("Invoice not found or has no Stripe Checkout session");
       }
 
-      logger.info("QB invoice email requested", { invoiceId, email });
+      logger.info("Stripe payment email requested", { invoiceId, email });
       sendSuccess(res, { sent: true, email });
     } catch (err) {
       sendError(res, err);
@@ -360,7 +382,7 @@ router.get("/invoice/:invoiceId/pdf", requireAuth, async (req, res) => {
       select: { invoiceNumber: true, quickbooksInvoiceId: true },
     });
     if (!invoice?.quickbooksInvoiceId) {
-      throw new NotFoundError("Invoice not found or has no QuickBooks invoice");
+      throw new NotFoundError("Invoice not found or has no Stripe Checkout session");
     }
 
     const user = getUserInfo(req);
@@ -375,22 +397,7 @@ router.get("/invoice/:invoiceId/pdf", requireAuth, async (req, res) => {
       userAgent: getUserAgent(req),
     });
 
-    try {
-      const pdfBuffer = await getInvoicePdf(invoice.quickbooksInvoiceId);
-      res.setHeader("Content-Type", "application/pdf");
-      res.setHeader(
-        "Content-Disposition",
-        `attachment; filename="invoice-${invoice.invoiceNumber}.pdf"`,
-      );
-      res.send(pdfBuffer);
-      return;
-    } catch (pdfErr) {
-      logger.warn("QB PDF retrieval failed, returning placeholder", {
-        invoiceId: req.params.invoiceId,
-        error: String(pdfErr),
-      });
-      sendSuccess(res, { message: "PDF generation pending — QB connection unavailable" });
-    }
+    throw new NotFoundError("PDF downloads are not available for Stripe Checkout payments");
   } catch (err) {
     sendError(res, err);
   }
@@ -405,7 +412,7 @@ router.get("/invoice/:invoiceId/preview", requireAuth, async (req, res) => {
       select: { quickbooksInvoiceId: true },
     });
     if (!invoice?.quickbooksInvoiceId) {
-      throw new NotFoundError("Invoice not found or has no QuickBooks invoice");
+      throw new NotFoundError("Invoice not found or has no Stripe Checkout session");
     }
 
     const user = getUserInfo(req);
@@ -415,13 +422,13 @@ router.get("/invoice/:invoiceId/preview", requireAuth, async (req, res) => {
       actionType: "invoice_previewed",
       entityType: "invoice",
       entityId: req.params.invoiceId,
-      metadata: { qbInvoiceId: invoice.quickbooksInvoiceId },
+      metadata: { stripeCheckoutSessionId: invoice.quickbooksInvoiceId },
       ipAddress: getIpAddress(req),
       userAgent: getUserAgent(req),
     });
 
     sendSuccess(res, {
-      previewUrl: `https://app.qbo.intuit.com/app/invoice?txnId=${invoice.quickbooksInvoiceId}`,
+      previewUrl: await getCheckoutUrl(invoice.quickbooksInvoiceId),
     });
   } catch (err) {
     sendError(res, err);

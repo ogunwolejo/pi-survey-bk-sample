@@ -5,7 +5,6 @@ import { getCorrelationId } from "../middleware/correlation.middleware";
 import { envStore, AppEnv } from "../env-store";
 
 const baseFileOptions = {
-  handleExceptions: true,
   json: true,
   maxsize: 5_242_880, // 5 MB
   maxFiles: 5,
@@ -35,7 +34,6 @@ function consoleOptions() {
   if (isLocal) {
     return {
       level: "debug",
-      handleExceptions: true,
       format: format.combine(
         format.colorize({ all: true }),
         format.padLevels(),
@@ -57,7 +55,6 @@ function consoleOptions() {
   // Production / staging — plain JSON for CloudWatch ingestion
   return {
     level: "info",
-    handleExceptions: true,
   };
 }
 

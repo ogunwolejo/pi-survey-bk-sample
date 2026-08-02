@@ -13,7 +13,7 @@ interface ProposalQuote {
   price: number;
   priceBreakdown: unknown;
   estimatedTimeframe: string | null;
-  county: string | null;
+  country: string | null;
 }
 
 interface ProposalClient {
@@ -218,7 +218,7 @@ function buildProposalResponse(
     price: unknown;
     priceBreakdown: unknown;
     estimatedTimeframe: string | null;
-    propertyCounty: string | null;
+    propertyCountry: string | null;
   },
   client: { firstName: string; lastName: string; email: string },
   payment: { paymentRequired: boolean; paymentTerms: string; depositPercentage: number; depositAmount: number },
@@ -239,7 +239,7 @@ function buildProposalResponse(
       price: Number(quote.price),
       priceBreakdown: flattenPriceBreakdown(quote.priceBreakdown),
       estimatedTimeframe: quote.estimatedTimeframe,
-      county: quote.propertyCounty,
+      country: quote.propertyCountry,
     },
     client: {
       name: `${client.firstName} ${client.lastName}`,

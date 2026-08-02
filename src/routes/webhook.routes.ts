@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { Router, Request, Response } from "express";
+import Stripe from "stripe";
 import type { Server } from "socket.io";
 import { InvoiceStatus, OrderStatus, QuoteStatus, type PaymentTerms, type Prisma } from "@prisma/client";
 import { prisma } from "../lib/prisma";
@@ -9,14 +10,14 @@ import { getNextSequence } from "../lib/sequential-number";
 import { emitDashboardEvent, emitPaymentEvent } from "../lib/socket-emitter";
 import { ROOM_PREFIXES } from "../lib/socket-rooms";
 import { envStore } from "../env-store";
-import { notifyHollyOrderCreated, notifyResearchLeader } from "../services/notification.service";
-import { fireUnifiedEvent, CustomerIoEventsNames } from "../services/customerio.service";
+import { notifyOfficeManagersOrderCreated, notifyResearchLeader } from "../services/notification.service";
+import { cancelClientReminders } from "../workers/client-reminder.worker";
 import { tryTransitionToResearchQueued } from "../services/payment-gate.service";
 
 // ---------------------------------------------------------------------------
-// QuickBooks event payload shapes (loosely typed for webhook flexibility)
+// Normalized Stripe payment payload used by the Checkout webhook handler.
 // ---------------------------------------------------------------------------
-interface QBPaymentEvent {
+interface StripePaymentEvent {
   eventType: string;
   payload?: {
     Payment?: {
@@ -41,60 +42,44 @@ export function createWebhookRouter(io: Server): Router {
   const router = Router();
 
   // -------------------------------------------------------------------------
-  // POST /quickbooks → QuickBooks webhook handler
+// POST /stripe → Stripe Checkout / PaymentIntent payment handler
   // -------------------------------------------------------------------------
-  router.post("/quickbooks", async (req: Request, res: Response) => {
-    res.status(200).json({ received: true });
-
+  router.post("/stripe", async (req: Request, res: Response) => {
     try {
-      const signature = req.headers["x-intuit-signature"] as string | undefined;
-      logger.info("[QB Webhook] Received", { signature: signature ?? "(none)", body: req.body });
+      const signature = req.headers["stripe-signature"] as string | undefined;
+      if (!signature || !envStore.STRIPE_WEBHOOK_SECRET) {
+        res.status(400).json({ error: "Stripe signature verification is not configured" });
+        return;
+      }
+      const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody;
+      if (!rawBody) {
+        res.status(400).json({ error: "Missing raw Stripe webhook body" });
+        return;
+      }
+      const stripe = new Stripe(envStore.STRIPE_SECRET_KEY);
+      const event = stripe.webhooks.constructEvent(rawBody, signature, envStore.STRIPE_WEBHOOK_SECRET);
+      const session = event.data.object as Stripe.Checkout.Session;
+      const payment = {
+        Id: session.payment_intent?.toString() ?? session.id,
+        TotalAmt: (session.amount_total ?? 0) / 100,
+        PaymentMethod: session.payment_method_types?.[0] === "us_bank_account" ? "ach" : "credit_card",
+        TransactionNum: session.payment_intent?.toString() ?? session.id,
+        LinkedTxns: [{ TxnId: session.id, TxnType: "Invoice" }],
+      };
 
-      const verifierToken = envStore.QUICKBOOKS_WEBHOOK_VERIFIER_TOKEN;
-      if (verifierToken) {
-        if (!signature) {
-          logger.warn("[QB Webhook] Missing x-intuit-signature, skipping event");
-          return;
-        }
-        const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody
-          ?? Buffer.from(JSON.stringify(req.body));
-        const expectedSig = crypto
-          .createHmac("sha256", verifierToken)
-          .update(rawBody)
-          .digest("base64");
-        if (signature !== expectedSig) {
-          logger.warn("[QB Webhook] Signature mismatch, skipping event", {
-            expected: expectedSig.substring(0, 10) + "...",
-            received: signature.substring(0, 10) + "...",
-          });
-          return;
-        }
-        logger.info("[QB Webhook] Signature verified");
+      if (event.type === "checkout.session.completed" || event.type === "checkout.session.async_payment_succeeded") {
+        await handleStripePaymentCompleted({ eventType: "payment.completed", payload: { Payment: payment } }, io);
+      } else if (event.type === "checkout.session.async_payment_failed") {
+        await handleStripePaymentFailed({ eventType: "payment.failed", payload: { Payment: payment } });
       } else {
-        logger.warn("[QB Webhook] QUICKBOOKS_WEBHOOK_VERIFIER_TOKEN not configured, proceeding without verification");
+        logger.info("[Stripe Webhook] Unhandled event", { type: event.type });
       }
-
-      const events: QBPaymentEvent[] = Array.isArray(req.body)
-        ? (req.body as QBPaymentEvent[])
-        : [req.body as QBPaymentEvent];
-
-      for (const event of events) {
-        const eventType = event.eventType ?? "";
-
-        if (eventType === "payment.completed") {
-          await handleQBPaymentCompleted(event, io);
-        } else if (eventType === "payment.failed") {
-          await handleQBPaymentFailed(event);
-        } else if (eventType === "payment.refunded") {
-          await handleQBPaymentRefunded(event);
-        } else {
-          logger.info("[QB Webhook] Unhandled event type", { eventType });
-        }
-      }
+      res.status(200).json({ received: true });
     } catch (err) {
-      logger.error("[QB Webhook] Processing error", {
+      logger.error("[Stripe Webhook] Processing error", {
         error: err instanceof Error ? err.message : String(err),
       });
+      res.status(400).json({ error: "Invalid Stripe webhook" });
     }
   });
 
@@ -132,20 +117,20 @@ export function createWebhookRouter(io: Server): Router {
 }
 
 // ---------------------------------------------------------------------------
-// Handler: QuickBooks payment.completed
+// Handler: Stripe payment.completed
 // ---------------------------------------------------------------------------
-async function handleQBPaymentCompleted(event: QBPaymentEvent, io: Server): Promise<void> {
+async function handleStripePaymentCompleted(event: StripePaymentEvent, io: Server): Promise<void> {
   const payment = event.payload?.Payment;
   if (!payment) {
-    logger.warn("[QB Webhook] payment.completed missing Payment payload");
+    logger.warn("[Stripe Webhook] payment.completed missing payment payload");
     return;
   }
 
   const transactionId = payment.TransactionNum ?? payment.Id;
-  const qbInvoiceId = payment.LinkedTxns?.find((t) => t.TxnType === "Invoice")?.TxnId;
+  const checkoutSessionId = payment.LinkedTxns?.find((t) => t.TxnType === "Invoice")?.TxnId;
 
-  if (!qbInvoiceId) {
-    logger.warn("[QB Webhook] payment.completed: no linked Invoice found");
+  if (!checkoutSessionId) {
+    logger.warn("[Stripe Webhook] payment.completed: no linked Checkout Session found");
     return;
   }
 
@@ -154,20 +139,43 @@ async function handleQBPaymentCompleted(event: QBPaymentEvent, io: Server): Prom
       where: { transactionId },
     });
     if (existingPayment) {
-      logger.info("[QB Webhook] Duplicate payment, skipping", { transactionId });
+      logger.info("[Stripe Webhook] Duplicate payment, skipping", { transactionId });
       return;
     }
   }
 
   const invoice = await prisma.invoice.findFirst({
-    where: { quickbooksInvoiceId: qbInvoiceId },
+    where: { quickbooksInvoiceId: checkoutSessionId },
     include: {
       invoiceLineItems: true,
     },
   });
 
   if (!invoice) {
-    logger.warn("[QB Webhook] Invoice not found for QB id", { qbInvoiceId });
+    // Internal Stripe collection links are not backed by an invoice. Match the
+    // Checkout Session ID recorded when the pending payment was created.
+    const pendingStripePayment = await prisma.payment.findFirst({
+      where: { transactionId: checkoutSessionId, status: "pending", paymentSource: "stripe" },
+    });
+    if (pendingStripePayment?.orderId) {
+      await prisma.$transaction(async (tx) => {
+        const order = await tx.order.findUniqueOrThrow({
+          where: { id: pendingStripePayment.orderId! },
+          select: { amountPaid: true, balanceRemaining: true },
+        });
+        const appliedAmount = Number(pendingStripePayment.baseAmount ?? pendingStripePayment.amount);
+        const amountPaid = Math.round((Number(order.amountPaid) + appliedAmount) * 100) / 100;
+        const balanceRemaining = Math.max(0, Math.round((Number(order.balanceRemaining) - appliedAmount) * 100) / 100);
+        await tx.payment.update({
+          where: { id: pendingStripePayment.id },
+          data: { status: "completed", completedAt: new Date(), paymentDate: new Date(), transactionId },
+        });
+        await tx.order.update({ where: { id: pendingStripePayment.orderId! }, data: { amountPaid, balanceRemaining } });
+      });
+      await advanceOrderOnPayment(pendingStripePayment.orderId, io);
+      return;
+    }
+    logger.warn("[Stripe Webhook] Invoice not found for Checkout Session", { checkoutSessionId });
     return;
   }
 
@@ -180,7 +188,7 @@ async function handleQBPaymentCompleted(event: QBPaymentEvent, io: Server): Prom
     await handleStandardPayment(invoice, amount, transactionId, io);
   }
 
-  logger.info("[QB Webhook] Payment recorded", {
+  logger.info("[Stripe Webhook] Payment recorded", {
     invoiceId: invoice.id,
     amount,
     transactionId,
@@ -200,7 +208,7 @@ async function handleStandardPayment(
   await prisma.$transaction(async (tx) => {
     const pendingPayment = invoice.orderId
       ? await tx.payment.findFirst({
-          where: { orderId: invoice.orderId, status: "pending", paymentSource: "quickbooks_payments" },
+          where: { orderId: invoice.orderId, status: "pending", paymentSource: "stripe" },
           orderBy: { createdAt: "desc" },
         })
       : null;
@@ -244,9 +252,9 @@ async function handleStandardPayment(
           amount,
           paymentMethod: "other",
           transactionId: transactionId ?? null,
-          paymentSource: "quickbooks_payments",
+          paymentSource: "stripe",
           completedAt: new Date(),
-          notes: `QuickBooks payment — Invoice ${invoice.invoiceNumber}`,
+          notes: `Stripe payment — Invoice ${invoice.invoiceNumber}`,
         },
       });
     }
@@ -301,50 +309,29 @@ async function advanceOrderOnPayment(
   });
 
   if (!order) {
-    logger.warn("[QB Webhook] Order not found for payment advancement", { orderId });
+    logger.warn("[Stripe Webhook] Order not found for payment advancement", { orderId });
     return;
   }
 
   if (order.status !== OrderStatus.pending_payment) {
-    logger.info("[QB Webhook] Order not in pending_payment, skipping advancement", {
+    logger.info("[Stripe Webhook] Order not in pending_payment, skipping advancement", {
       orderId,
       currentStatus: order.status,
     });
     return;
   }
 
-  const clientName = order.client
-    ? `${order.client.firstName} ${order.client.lastName}`
-    : "Client";
+  await cancelClientReminders("payment", "order", order.id);
 
-  fireUnifiedEvent({
-    contactId: order.clientId ?? order.id,
-    identifyAttributes: {
-      email: order.client?.email ?? "",
-      first_name: order.client?.firstName ?? "",
-      last_name: order.client?.lastName ?? "",
-    },
-    unifiedEventName: CustomerIoEventsNames.PAYMENT_REMINDER_STOP,
-    legacyEventName: CustomerIoEventsNames.ORDER_PAYMENT_REMINDER_STOP,
-    attributes: {
-      source_type: "order",
-      source_id: order.id,
-      source_number: order.orderNumber,
-      client_name: clientName,
-      client_email: order.client?.email ?? "",
-      amount: String(Number(order.price)),
-    },
-  });
-
-  const transitioned = await tryTransitionToResearchQueued(orderId, null, "QuickBooks Webhook", io);
+  const transitioned = await tryTransitionToResearchQueued(orderId, null, "Stripe Webhook", io);
 
   if (transitioned) {
-    logger.info("[QB Webhook] Order advanced to research_queued after payment", {
+    logger.info("[Stripe Webhook] Order advanced to research_queued after payment", {
       orderId,
       orderNumber: order.orderNumber,
     });
   } else {
-    logger.info("[QB Webhook] Payment recorded but conditions not fully met for research_queued transition", {
+    logger.info("[Stripe Webhook] Payment recorded but conditions not fully met for research_queued transition", {
       orderId,
       orderNumber: order.orderNumber,
     });
@@ -378,7 +365,7 @@ async function handleQuotePayment(
     });
 
     if (!quote) {
-      logger.error("[QB Webhook] Quote not found for invoice", {
+      logger.error("[Stripe Webhook] Quote not found for invoice", {
         invoiceId: invoice.id,
         quoteId: invoice.quoteId,
       });
@@ -410,7 +397,7 @@ async function handleQuotePayment(
           propertyCity: quote.propertyCity,
           propertyState: quote.propertyState,
           propertyZip: quote.propertyZip,
-          propertyCounty: quote.propertyCounty,
+          propertyCountry: quote.propertyCountry,
           propertyType: quote.propertyType,
           pin: quote.pin,
           additionalPins: quote.additionalPins,
@@ -463,9 +450,21 @@ async function handleQuotePayment(
         paymentType,
         completedAt: today,
         transactionId: transactionId ?? null,
-        paymentSource: "quickbooks_payments",
-        notes: `QuickBooks payment for proposal ${quote.quoteNumber}`,
+        paymentSource: "stripe",
+        notes: `Stripe payment for proposal ${quote.quoteNumber}`,
       },
+    });
+
+    // The checkout total includes any card processing fee. Only the service
+    // amount reduces the order balance and is reported as the client payment.
+    const amountPaid = Math.min(
+      quotePrice,
+      Math.round((Number(order.amountPaid) + feeBreakdown.baseAmount) * 100) / 100,
+    );
+    const balanceRemaining = Math.max(0, Math.round((quotePrice - amountPaid) * 100) / 100);
+    order = await tx.order.update({
+      where: { id: order.id },
+      data: { amountPaid, balanceRemaining },
     });
 
     await tx.invoice.update({
@@ -502,33 +501,33 @@ async function handleQuotePayment(
     orderNumber: result.order.orderNumber,
     status: OrderStatus.new,
   });
+  // Quote payments create the order in this handler, so emit the same payment
+  // event as the standard-order path. Public pages can immediately replace the
+  // waiting state when the customer returns from Stripe.
+  io.emit("invoice:payment_received", {
+    invoiceId: invoice.id,
+    invoiceNumber: invoice.invoiceNumber,
+    orderId: result.order.id,
+    amount: feeBreakdown.baseAmount,
+    transactionId,
+  });
+  io.emit("payment:received", {
+    invoiceId: invoice.id,
+    invoiceNumber: invoice.invoiceNumber,
+    orderId: result.order.id,
+    amount: feeBreakdown.baseAmount,
+    transactionId,
+  });
 
   // Fire-and-forget — notify Holly across all channels
-  void notifyHollyOrderCreated(result.order, result.quote, io).catch((err) =>
-    logger.error("[QB Webhook] notifyHollyOrderCreated failed", {
+  void notifyOfficeManagersOrderCreated(result.order, result.quote, io).catch((err) =>
+    logger.error("[Stripe Webhook] notifyOfficeManagersOrderCreated failed", {
       error: err instanceof Error ? err.message : String(err),
       orderId: result.order.id,
     })
   );
 
-  fireUnifiedEvent({
-    contactId: result.quote.id,
-    identifyAttributes: {
-      email: result.quote.client.email,
-      first_name: result.quote.client.firstName,
-      last_name: result.quote.client.lastName,
-    },
-    unifiedEventName: CustomerIoEventsNames.PAYMENT_REMINDER_STOP,
-    attributes: {
-      source_type: "quote",
-      source_id: result.quote.id,
-      source_number: result.quote.quoteNumber,
-      client_name: `${result.quote.client.firstName} ${result.quote.client.lastName}`,
-      client_email: result.quote.client.email,
-      amount: String(Number(result.quote.price)),
-      order_number: result.order.orderNumber,
-    },
-  });
+  await cancelClientReminders("payment", "quote", result.quote.id);
 
   const paymentAudit = await prisma.entityAuditLog.create({
     data: {
@@ -536,7 +535,7 @@ async function handleQuotePayment(
       entityId: result.quote.id,
       entityNumber: result.quote.quoteNumber,
       action: "updated",
-      userName: "QuickBooks Webhook",
+      userName: "Stripe Webhook",
       changedAt: new Date(),
       changes: {
         amount: feeBreakdown.totalAmount,
@@ -544,7 +543,7 @@ async function handleQuotePayment(
         processingFee: feeBreakdown.processingFee,
         transactionId,
       } as Prisma.InputJsonValue,
-      changeSummary: `Payment of $${feeBreakdown.totalAmount.toFixed(2)} received via QuickBooks`,
+      changeSummary: `Payment of $${feeBreakdown.baseAmount.toFixed(2)} received via Stripe`,
       source: "system",
     },
     include: { user: { select: { id: true, name: true } } },
@@ -563,7 +562,7 @@ async function handleQuotePayment(
       entityId: result.quote.id,
       entityNumber: result.quote.quoteNumber,
       action: "created",
-      userName: "QuickBooks Webhook",
+      userName: "Stripe Webhook",
       changedAt: new Date(),
       changes: {
         orderId: result.order.id,
@@ -640,18 +639,18 @@ function extractFeeBreakdown(
 }
 
 // ---------------------------------------------------------------------------
-// Handler: QuickBooks payment.failed
+// Handler: Stripe payment.failed
 // ---------------------------------------------------------------------------
-async function handleQBPaymentFailed(event: QBPaymentEvent): Promise<void> {
+async function handleStripePaymentFailed(event: StripePaymentEvent): Promise<void> {
   const payment = event.payload?.Payment;
   if (!payment) {
-    logger.warn("[QB Webhook] payment.failed missing Payment payload");
+    logger.warn("[Stripe Webhook] payment.failed missing payment payload");
     return;
   }
 
   const qbInvoiceId = payment.LinkedTxns?.find((t) => t.TxnType === "Invoice")?.TxnId;
   if (!qbInvoiceId) {
-    logger.warn("[QB Webhook] payment.failed: no linked Invoice found");
+    logger.warn("[Stripe Webhook] payment.failed: no linked Checkout Session found");
     return;
   }
 
@@ -659,13 +658,13 @@ async function handleQBPaymentFailed(event: QBPaymentEvent): Promise<void> {
     where: { quickbooksInvoiceId: qbInvoiceId },
   });
   if (!invoice) {
-    logger.warn("[QB Webhook] Invoice not found for failed payment", { qbInvoiceId });
+    logger.warn("[Stripe Webhook] Invoice not found for failed payment", { qbInvoiceId });
     return;
   }
 
   const pendingPayment = invoice.orderId
     ? await prisma.payment.findFirst({
-        where: { orderId: invoice.orderId, status: "pending", paymentSource: "quickbooks_payments" },
+        where: { orderId: invoice.orderId, status: "pending", paymentSource: "stripe" },
         orderBy: { createdAt: "desc" },
       })
     : null;
@@ -676,15 +675,15 @@ async function handleQBPaymentFailed(event: QBPaymentEvent): Promise<void> {
       data: {
         status: "failed",
         failedAt: new Date(),
-        failureReason: payment.TransactionNum ?? "Payment failed via QuickBooks",
+        failureReason: payment.TransactionNum ?? "Payment failed via Stripe",
       },
     });
-    logger.info("[QB Webhook] Pending payment marked as failed", {
+    logger.info("[Stripe Webhook] Pending payment marked as failed", {
       paymentId: pendingPayment.id,
       invoiceId: invoice.id,
     });
   } else {
-    logger.warn("[QB Webhook] No pending payment found to mark as failed", {
+    logger.warn("[Stripe Webhook] No pending payment found to mark as failed", {
       invoiceId: invoice.id,
       orderId: invoice.orderId,
     });
@@ -692,18 +691,18 @@ async function handleQBPaymentFailed(event: QBPaymentEvent): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Handler: QuickBooks payment.refunded
+// Handler: Stripe payment.refunded
 // ---------------------------------------------------------------------------
-async function handleQBPaymentRefunded(event: QBPaymentEvent): Promise<void> {
+async function handleStripePaymentRefunded(event: StripePaymentEvent): Promise<void> {
   const payment = event.payload?.Payment;
   if (!payment) {
-    logger.warn("[QB Webhook] payment.refunded missing Payment payload");
+    logger.warn("[Stripe Webhook] payment.refunded missing payment payload");
     return;
   }
 
   const qbInvoiceId = payment.LinkedTxns?.find((t) => t.TxnType === "Invoice")?.TxnId;
   if (!qbInvoiceId) {
-    logger.warn("[QB Webhook] payment.refunded: no linked Invoice found");
+    logger.warn("[Stripe Webhook] payment.refunded: no linked Checkout Session found");
     return;
   }
 
@@ -713,7 +712,7 @@ async function handleQBPaymentRefunded(event: QBPaymentEvent): Promise<void> {
   });
 
   if (!invoice) {
-    logger.warn("[QB Webhook] Invoice not found for refund", { qbInvoiceId });
+    logger.warn("[Stripe Webhook] Invoice not found for refund", { qbInvoiceId });
     return;
   }
 
@@ -723,7 +722,7 @@ async function handleQBPaymentRefunded(event: QBPaymentEvent): Promise<void> {
   });
 
   if (!systemAdmin) {
-    logger.error("[QB Webhook] No super_admin found to record credit approver", { invoiceId: invoice.id });
+    logger.error("[Stripe Webhook] No super_admin found to record credit approver", { invoiceId: invoice.id });
     return;
   }
 
@@ -735,7 +734,7 @@ async function handleQBPaymentRefunded(event: QBPaymentEvent): Promise<void> {
         clientId: invoice.client.id,
         invoiceId: invoice.id,
         amount: refundAmount,
-        reason: `QuickBooks refund — QB Invoice ID: ${qbInvoiceId}`,
+        reason: `Stripe refund — Checkout Session ID: ${qbInvoiceId}`,
         approvedBy: systemAdmin.id,
         approvedAt: new Date(),
       },
@@ -747,7 +746,7 @@ async function handleQBPaymentRefunded(event: QBPaymentEvent): Promise<void> {
     });
   });
 
-  logger.info("[QB Webhook] Refund credit recorded", { invoiceId: invoice.id, refundAmount });
+  logger.info("[Stripe Webhook] Refund credit recorded", { invoiceId: invoice.id, refundAmount });
 }
 
 // ---------------------------------------------------------------------------

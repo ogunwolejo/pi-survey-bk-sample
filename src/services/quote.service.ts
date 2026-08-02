@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from "uuid";
 import { addDays } from "date-fns";
-import { Prisma, QuoteStatus, OrderStatus, SurveyType, PropertyType, QuoteSource, PaymentTerms, Priority, Team, LockedGates, DeliveryPreference, County } from "@prisma/client";
+import { Prisma, QuoteStatus, OrderStatus, SurveyType, PropertyType, QuoteSource, PaymentTerms, Priority, Team, LockedGates, DeliveryPreference } from "@prisma/client";
 import { prisma } from "../lib/prisma";
 import { withTransaction } from "../lib/transaction";
 import { getNextSequence } from "../lib/sequential-number";
@@ -8,9 +8,11 @@ import { NotFoundError, ValidationError, ConflictError } from "../lib/errors";
 import { quoteLogger as logger } from "../lib/logger";
 import { findOrCreateFromSubmission } from "./contact.service";
 import { calculateDates } from "./date-calculation.service";
-import { fireUnifiedEvent, CustomerIoEventsNames } from "./customerio.service";
 import { detectPaymentRequirement, type PaymentDetectionResult } from "./payment-detection.service";
 import { envStore } from "../env-store";
+import { scheduleClientReminders } from "../workers/client-reminder.worker";
+import { sendEmail } from "./email.service";
+import { proposalReminderEmailHtml } from "./email-templates";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -58,7 +60,7 @@ export interface QuoteFilters {
   dateTo?: Date;
   surveyType?: string;
   source?: string;
-  county?: string;
+  country?: string;
   customerType?: string;
   propertyType?: string;
 }
@@ -77,7 +79,7 @@ export interface CreateQuoteData {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty: string;
+  propertyCountry?: string;
   pin: string;
   additionalPins?: string[];
   surveyType: "boundary" | "alta" | "condominium" | "topography" | "other";
@@ -143,7 +145,7 @@ export async function calculateExpiry(): Promise<Date> {
 // ─── create ───────────────────────────────────────────────────────────────────
 
 export async function create(data: CreateQuoteData, userId?: string): Promise<object> {
-  logger.info("Creating quote", { source: data.source, surveyType: data.surveyType, county: data.propertyCounty, userId });
+  logger.info("Creating quote", { source: data.source, surveyType: data.surveyType, county: data.propertyCountry, userId });
 
   let clientId = data.clientId;
   if (!clientId) {
@@ -166,7 +168,7 @@ export async function create(data: CreateQuoteData, userId?: string): Promise<ob
     logger.info("Contact resolved for quote", { clientId });
   }
 
-  const defaultBasePrice = await getBasePriceForCounty(data.propertyCounty);
+  const defaultBasePrice = await getBasePriceForCounty(data.propertyCountry);
   const basePrice = data.basePriceAtCreation ?? defaultBasePrice;
   const expiryDate = await calculateExpiry();
   const quoteNumber = await getNextSequence("QUOTE");
@@ -183,7 +185,7 @@ export async function create(data: CreateQuoteData, userId?: string): Promise<ob
         propertyCity: data.propertyCity,
         propertyState: data.propertyState,
         propertyZip: data.propertyZip,
-        propertyCounty: data.propertyCounty as County | undefined,
+        propertyCountry: data.propertyCountry ?? undefined,
         pin: data.pin,
         additionalPins: data.additionalPins ?? [],
         surveyType: data.surveyType as SurveyType,
@@ -266,7 +268,7 @@ export async function createDraft(data: CreateDraftData): Promise<object> {
         propertyCity: "",
         propertyState: "",
         propertyZip: "",
-        propertyCounty: null,
+        propertyCountry: null,
         pin: "",
         basePriceAtCreation: basePrice,
         expiryDate,
@@ -295,7 +297,7 @@ export interface FinalizeDraftData {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty: string;
+  propertyCountry?: string;
   pin: string;
   additionalPins?: string[];
   surveyType: "boundary" | "alta" | "condominium" | "topography" | "other";
@@ -320,7 +322,7 @@ export interface FinalizeDraftData {
 }
 
 export async function finalizeDraft(quoteId: string, data: FinalizeDraftData): Promise<object> {
-  logger.info("Finalizing draft quote", { quoteId, surveyType: data.surveyType, county: data.propertyCounty });
+  logger.info("Finalizing draft quote", { quoteId, surveyType: data.surveyType, county: data.propertyCountry });
   const existing = await prisma.quote.findUnique({
     where: { id: quoteId },
     select: { id: true, status: true, deletedAt: true },
@@ -335,7 +337,7 @@ export async function finalizeDraft(quoteId: string, data: FinalizeDraftData): P
     throw new ValidationError(`Quote is not in draft status (current: ${existing.status})`);
   }
 
-  const basePrice = await getBasePriceForCounty(data.propertyCounty);
+  const basePrice = await getBasePriceForCounty(data.propertyCountry);
   const expiryDate = await calculateExpiry();
 
   return withTransaction(async (tx) => {
@@ -348,7 +350,7 @@ export async function finalizeDraft(quoteId: string, data: FinalizeDraftData): P
         propertyCity: data.propertyCity,
         propertyState: data.propertyState,
         propertyZip: data.propertyZip,
-        propertyCounty: data.propertyCounty as County | undefined,
+        propertyCountry: data.propertyCountry ?? undefined,
         pin: data.pin,
         additionalPins: data.additionalPins ?? [],
         surveyType: data.surveyType as SurveyType,
@@ -406,8 +408,8 @@ export async function list(
           },
         }
       : {}),
-    ...(filters.county
-      ? { propertyCounty: { in: filters.county.split(",") as County[] } }
+    ...(filters.country
+      ? { propertyCountry: { in: filters.country.split(",") } }
       : {}),
     ...(filters.customerType
       ? { customerType: { in: filters.customerType.split(",") as Prisma.EnumQuoteCustomerTypeNullableFilter<"Quote">["in"] } }
@@ -491,7 +493,7 @@ export async function update(
       ...(data.propertyCity ? { propertyCity: data.propertyCity } : {}),
       ...(data.propertyState ? { propertyState: data.propertyState } : {}),
       ...(data.propertyZip ? { propertyZip: data.propertyZip } : {}),
-      ...(data.propertyCounty ? { propertyCounty: data.propertyCounty as County } : {}),
+      ...(data.propertyCountry ? { propertyCountry: data.propertyCountry } : {}),
       ...(data.pin ? { pin: data.pin } : {}),
       ...(data.additionalPins !== undefined ? { additionalPins: data.additionalPins } : {}),
       ...(data.surveyType ? { surveyType: data.surveyType as SurveyType } : {}),
@@ -694,7 +696,7 @@ export async function accept(
           propertyCity: quote.propertyCity,
           propertyState: quote.propertyState,
           propertyZip: quote.propertyZip,
-          propertyCounty: quote.propertyCounty,
+          propertyCountry: quote.propertyCountry,
           pin: quote.pin,
           additionalPins: quote.additionalPins,
           pinLatitude: quote.pinLatitude,
@@ -821,65 +823,34 @@ function resolvePayment(params: {
   };
 }
 
-export function buildQuoteSentEventAttributes(params: {
-  quote: QuoteWithClient;
-  tokenUrl: string;
-  paymentDetection: PaymentDetectionResult;
-}): Record<string, unknown> {
-  const { quote, tokenUrl, paymentDetection: pd } = params;
-  const client = quote.client;
-  const useBilling = !quote.billingAddressSameAsService;
-
-  const billingAddr = useBilling
-    ? { line1: quote.billingAddressLine1 ?? "", line2: quote.billingAddressLine2 ?? "", city: quote.billingCity ?? "", state: quote.billingState ?? "", zip: quote.billingZip ?? "" }
-    : { line1: quote.propertyAddressLine1, line2: quote.propertyAddressLine2 ?? "", city: quote.propertyCity, state: quote.propertyState, zip: quote.propertyZip };
-
-  return {
-    payment_required: pd.paymentRequired,
-    billing_address: billingAddr,
-    sequential_number: quote.quoteNumber,
-    client_name: `${client.firstName} ${client.lastName}`,
-    client_email: client.email,
-    property_address: {
-      line1: quote.propertyAddressLine1, line2: quote.propertyAddressLine2 ?? "",
-      city: quote.propertyCity, state: quote.propertyState,
-      zip: quote.propertyZip, county: quote.propertyCounty ?? "",
-    },
-    survey_type: quote.surveyType ?? "",
-    county: quote.propertyCounty ?? "",
-    price: Number(quote.price),
-    price_breakdown: pd.paymentRequired ? (quote.priceBreakdown ?? null) : null,
-    payment_terms: pd.paymentTerms,
-    deposit_percentage: pd.paymentRequired ? pd.depositPercentage : null,
-    deposit_amount: pd.paymentRequired ? pd.depositAmount : null,
-    tokenized_link: tokenUrl,
-    proposal_url: tokenUrl,
-  };
+function scheduleQuoteProposalReminders(quote: QuoteWithClient, tokenUrl: string): void {
+  void scheduleClientReminders({
+    type: "proposal",
+    sourceType: "quote",
+    sourceId: quote.id,
+    email: quote.client.email,
+    firstName: quote.client.firstName,
+    sourceNumber: quote.quoteNumber,
+    url: tokenUrl,
+  }).catch((err: unknown) => logger.warn("Unable to schedule quote proposal reminders", {
+    err,
+    quoteId: quote.id,
+  }));
 }
 
-function fireQuoteSentCioEvent(quote: QuoteWithClient, tokenUrl: string, detection: PaymentDetectionResult): void {
-  const raw = buildQuoteSentEventAttributes({ quote, tokenUrl, paymentDetection: detection });
-  const propertyAddr = [quote.propertyAddressLine1, quote.propertyCity, quote.propertyState]
-    .filter(Boolean)
-    .join(", ");
-
-  fireUnifiedEvent({
-    contactId: quote.id,
-    identifyAttributes: {
-      email: quote.client.email,
-      first_name: quote.client.firstName,
-      last_name: quote.client.lastName,
-    },
-    unifiedEventName: CustomerIoEventsNames.PROPOSAL_SENT,
-    legacyEventName: CustomerIoEventsNames.QUOTE_SENT,
-    attributes: {
-      ...raw,
-      source_type: "quote",
-      source_id: quote.id,
-      source_number: quote.quoteNumber,
-      property_address: propertyAddr,
-      amount: String(Number(quote.price)),
-    },
+function sendQuoteProposalEmail(quote: QuoteWithClient, tokenUrl: string): void {
+  // All client-facing proposal email uses the shared gateway (Resend first,
+  // Gmail fallback). Email delivery must not block sending the quote itself.
+  void sendEmail({
+    to: quote.client.email,
+    subject: `Your Pi Surveying proposal #${quote.quoteNumber} is ready`,
+    html: proposalReminderEmailHtml({
+      clientFirstName: quote.client.firstName,
+      sourceNumber: quote.quoteNumber,
+      sourceType: "quote",
+      reminderNumber: 1,
+      proposalUrl: tokenUrl,
+    }),
   });
 }
 
@@ -925,7 +896,8 @@ export async function sendQuoteToClient(opts: SendToClientOptions): Promise<obje
   }, "Serializable");
 
   const tokenUrl = `${envStore.FRONTEND_URL}/proposal/${token.token}`;
-  fireQuoteSentCioEvent(quote, tokenUrl, detection);
+  sendQuoteProposalEmail(quote, tokenUrl);
+  scheduleQuoteProposalReminders(quote, tokenUrl);
   logger.info("Quote sent to client", { quoteId: opts.quoteId, tokenId: token.id });
 
   return {
@@ -988,7 +960,8 @@ export async function resendQuoteToClient(opts: SendToClientOptions): Promise<ob
   }, "Serializable");
 
   const tokenUrl = `${envStore.FRONTEND_URL}/proposal/${token.token}`;
-  fireQuoteSentCioEvent(quote, tokenUrl, detection);
+  sendQuoteProposalEmail(quote, tokenUrl);
+  scheduleQuoteProposalReminders(quote, tokenUrl);
   logger.info("Quote resent to client", { quoteId: opts.quoteId, tokenId: token.id });
 
   return {

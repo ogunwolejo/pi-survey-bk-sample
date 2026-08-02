@@ -196,10 +196,15 @@ export function startEscalationWorker(): { worker: Worker; queue: Queue } {
 
   const queue = new Queue(QUEUE_NAME, { connection });
 
-  // Register repeatable jobs
-  void queue.add(REPEATABLE_KEY, {}, { repeat: { every: 60 * 60 * 1000 }, jobId: REPEATABLE_KEY });
-  // Staking escalation check every 5 minutes
-  void queue.add(STAKING_CHECK_KEY, {}, { repeat: { every: 5 * 60 * 1000 }, jobId: STAKING_CHECK_KEY });
+  // BullMQ 6 uses job schedulers instead of the removed `repeat` job option.
+  void queue.upsertJobScheduler(REPEATABLE_KEY, { every: 60 * 60 * 1000 }, {
+    name: REPEATABLE_KEY,
+    data: {},
+  });
+  void queue.upsertJobScheduler(STAKING_CHECK_KEY, { every: 5 * 60 * 1000 }, {
+    name: STAKING_CHECK_KEY,
+    data: {},
+  });
 
   const worker = new Worker(
     QUEUE_NAME,

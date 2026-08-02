@@ -234,6 +234,7 @@ enum PaymentMethod {
 }
 
 enum PaymentSource {
+  stripe
   quickbooks_payments
   manual
 }
@@ -336,21 +337,6 @@ enum ChatEntityType {
   job
 }
 
-enum County {
-  cook
-  dupage
-  will
-  kane
-  lake
-  mchenry
-  kendall
-  dekalb
-  kankakee
-  iroquois
-  lasalle
-  grundy
-}
-
 enum LotShape {
   regular_rectangular
   irregular
@@ -408,7 +394,7 @@ model Quote {
   propertyCity           String       @map("property_city")
   propertyState          String       @map("property_state")
   propertyZip            String       @map("property_zip")
-  propertyCounty         County?      @map("property_county")
+  propertyCountry        String?      @map("property_country")
   pin                    String       @map("pin")
   additionalPins         String[]     @map("additional_pins")
   surveyType             SurveyType?  @map("survey_type")
@@ -501,7 +487,7 @@ model Quote {
   @@index([status])
   @@index([assignedTo])
   @@index([team, status])
-  @@index([propertyCounty])
+  @@index([propertyCountry])
   @@index([customerType])
   @@map("quotes")
 }
@@ -596,7 +582,7 @@ model Order {
   propertyCity            String?      @map("property_city")
   propertyState           String?      @map("property_state")
   propertyZip             String?      @map("property_zip")
-  propertyCounty          County?      @map("property_county")
+  propertyCountry         String?      @map("property_country")
   pin                     String?      @map("pin")
   additionalPins          String[]     @map("additional_pins")
   propertyType            PropertyType? @map("property_type")
@@ -726,7 +712,7 @@ model Job {
   propertyCity          String?          @map("property_city")
   propertyState         String?          @map("property_state")
   propertyZip           String?          @map("property_zip")
-  propertyCounty        County?          @map("property_county")
+  propertyCountry       String?          @map("property_country")
   pin                   String?          @map("pin")
   additionalPins        String[]         @default([]) @map("additional_pins")
   claimedById           String?          @map("claimed_by_id")
@@ -1043,6 +1029,7 @@ model User {
 
   // Staff fields (internal portal users)
   role                   UserRole         @map("role")
+  title                  String?          @map("title")
   platformAccess         PlatformAccess   @map("platform_access")
   team                   UserTeam         @default(residential) @map("team")
   isActive               Boolean          @default(true) @map("is_active")
@@ -1161,6 +1148,7 @@ model Invitation {
   token           String         @unique @map("token")
   email           String         @map("email")
   name            String         @map("name")
+  title           String?        @map("title")
   role            UserRole       @map("role")
   platformAccess  PlatformAccess @map("platform_access")
   team            UserTeam       @map("team")
@@ -1204,6 +1192,7 @@ model ShippingTask {
   orderId               String             @map("order_id")
   clientId              String             @map("client_id")
   status                ShippingTaskStatus @default(pending) @map("status")
+  deliveryMethod        DeliveryPreference @default(pdf_only) @map("delivery_method")
   carrier               Carrier            @map("carrier")
   mailingAddressLine1   String             @map("mailing_address_line_1")
   mailingAddressLine2   String?            @map("mailing_address_line_2")
@@ -1212,6 +1201,12 @@ model ShippingTask {
   mailingZip            String             @map("mailing_zip")
   recipientName         String             @map("recipient_name")
   chargeForShipping     Boolean            @default(false) @map("charge_for_shipping")
+  shippingFee           Decimal            @default(0) @db.Decimal(10, 2) @map("shipping_fee")
+  lateFee               Decimal            @default(0) @db.Decimal(10, 2) @map("late_fee")
+  paymentRequired       Boolean            @default(false) @map("payment_required")
+  paymentRequestedAt    DateTime?          @map("payment_requested_at")
+  readyAt               DateTime?          @map("ready_at")
+  lateFeeAppliedAt      DateTime?          @map("late_fee_applied_at")
   includePhysicalInvoice Boolean          @default(false) @map("include_physical_invoice")
   trackingNumber       String?            @map("tracking_number")
   shippedAt             DateTime?          @map("shipped_at")

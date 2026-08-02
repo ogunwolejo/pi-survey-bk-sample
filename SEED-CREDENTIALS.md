@@ -1,25 +1,8 @@
-# Pi Surveying — Seed User Credentials
+# Pi Surveying — Account Setup
 
-These credentials are created by the seed script (`prisma/seed.ts`) for **local**, **development**, and **staging** environments.
-
-> **Do NOT use these in production.** Production users should be onboarded via the invitation flow.
-
-## Default Password
-
-All seeded users share the same password unless overridden by the `SEED_EMPLOYEE_PASSWORD` environment variable.
-
-| Default Password |
-|------------------|
-| `Password123!`   |
-
-## Seeded Users
-
-| Name             | Email                          | Role            | Platform Access | Team        |
-|------------------|--------------------------------|-----------------|-----------------|-------------|
-| Holly Mitchell   | `holly@pisurveying.com`        | office_manager  | both          | residential |
-| Alex Thompson    | `alex@pisurveying.com`         | admin           | both            | both        |
-| Abinash Patel    | `abinash@pisurveying.com`      | pls_reviewer    | both            | both        |
-| Connor Walsh     | `connor@pisurveying.com`       | crew_manager    | both            | both        |
+User accounts are not seeded. Create the initial Super Admin and any staff
+accounts through the portal's `/create-account` page. Each account receives a
+magic sign-in link; passwords are not required.
 
 ## Role Descriptions
 
@@ -33,9 +16,6 @@ All seeded users share the same password unless overridden by the `SEED_EMPLOYEE
 
 ## Notes
 
-- **Super Admin** does not have a password credential — access is via magic link or OTP only.
-- **Holly** is configured for **mobile-only** access (the mobile app).
-- **Alex** is the admin owner of the company.
-- **Abinash** is the head of the research team (`pls_reviewer` role).
-- **Connor** is the crew manager.
-- The seed script uses `upsert` logic — re-running it will not duplicate users but will create missing credential accounts.
+- **Super Admin** and staff have no password credentials; access is via magic link or OTP only.
+- The initial setup form is available only until the first account has been created.
+- The seed script uses `upsert` logic for reference data and does not create users.

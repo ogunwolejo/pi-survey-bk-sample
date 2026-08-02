@@ -348,7 +348,7 @@ export async function getByCrewAndDate(crewId: string, date: Date): Promise<unkn
           propertyCity: true,
           propertyState: true,
           propertyZip: true,
-          propertyCounty: true,
+          propertyCountry: true,
           client: {
             select: { id: true, firstName: true, lastName: true, phone: true },
           },

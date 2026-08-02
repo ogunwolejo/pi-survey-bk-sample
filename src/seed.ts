@@ -1,13 +1,10 @@
 /**
- * Extracted seed logic — importable from both the container entrypoint
- * (compiled dist/seed.js) and the local-dev prisma/seed.ts wrapper (via tsx).
+ * Explicit reference-data seed, invoked only by the local `prisma db seed`
+ * command (via tsx). Application startup never imports or runs this module.
  */
-import { PrismaClient, UserRole, UserTeam, PlatformAccess } from "@prisma/client";
+import { PrismaClient } from "@prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import bcrypt from "bcryptjs";
 import { seedLog } from "./lib/deploy-logger";
-
-const BCRYPT_ROUNDS = 12;
 
 function getDatabaseUrl(): string {
   if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
@@ -89,87 +86,7 @@ export async function runSeed(): Promise<void> {
     }
     seedLog(`Upserted ${settings.length} system settings`);
 
-    // Seed users (super admin + employees) only when database has no users yet
-    const userCount = await prisma.user.count();
-    if (userCount > 0) {
-      seedLog(`Skipping user seed — ${userCount} user(s) already exist`);
-    } else {
-      seedLog("No users found — seeding super admin and employees...");
-
-      // Super admin
-      const superAdminEmail = process.env.SEED_ADMIN_EMAIL ?? "superadmin@pisurveying.com";
-      await prisma.user.create({
-        data: {
-          name: "Super Admin",
-          email: superAdminEmail,
-          role: UserRole.super_admin,
-          platformAccess: PlatformAccess.both,
-          team: UserTeam.both,
-          isActive: true,
-        },
-      });
-      seedLog(`Created super admin: ${superAdminEmail}`);
-
-      // Employee accounts
-      const password = process.env.SEED_EMPLOYEE_PASSWORD ?? "Password123!";
-      const hashedPassword = await bcrypt.hash(password, BCRYPT_ROUNDS);
-
-      const employees = [
-        {
-          name: "Holly Mitchell",
-          email: "holly@pisurveying.com",
-          role: UserRole.office_manager,
-          platformAccess: PlatformAccess.both,
-          team: UserTeam.residential,
-        },
-        {
-          name: "Alex Thompson",
-          email: "alex@pisurveying.com",
-          role: UserRole.admin,
-          platformAccess: PlatformAccess.both,
-          team: UserTeam.both,
-        },
-        {
-          name: "Abinash Patel",
-          email: "abinash@pisurveying.com",
-          role: UserRole.pls_reviewer,
-          platformAccess: PlatformAccess.both,
-          team: UserTeam.both,
-        },
-        {
-          name: "Connor Walsh",
-          email: "connor@pisurveying.com",
-          role: UserRole.crew_manager,
-          platformAccess: PlatformAccess.both,
-          team: UserTeam.both,
-        },
-      ];
-
-      for (const emp of employees) {
-        const user = await prisma.user.create({
-          data: {
-            name: emp.name,
-            email: emp.email,
-            role: emp.role,
-            platformAccess: emp.platformAccess,
-            team: emp.team,
-            isActive: true,
-            emailVerified: true,
-          },
-        });
-
-        await prisma.account.create({
-          data: {
-            accountId: user.id,
-            providerId: "credential",
-            userId: user.id,
-            password: hashedPassword,
-          },
-        });
-
-        seedLog(`Created employee: ${emp.email} (${emp.role})`);
-      }
-    }
+    seedLog("Staff accounts are created through the passwordless account setup flow.");
   } finally {
     await prisma.$disconnect();
   }

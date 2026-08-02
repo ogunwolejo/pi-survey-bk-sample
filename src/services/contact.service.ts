@@ -127,7 +127,7 @@ export async function list(
       skip: (page - 1) * limit,
       take: limit,
       orderBy: { createdAt: "desc" },
-      include: { clientDeliveryPreferences: true },
+      include: { clientDeliveryPreferences: { select: { id: true, clientId: true, deliveryMethod: true, mailingAddressLine1: true, mailingAddressLine2: true, mailingCity: true, mailingState: true, mailingZip: true, emailRecipients: true, ccRecipients: true, chargeForShipping: true, includePhysicalInvoice: true, deliveryLocation: true, specialInstructions: true, createdAt: true, updatedAt: true } } },
     }),
     prisma.client.count({ where }),
   ]);

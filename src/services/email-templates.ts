@@ -14,9 +14,6 @@
  * - orderFormReminder3Html()       → Day 3 abandoned-form reminder
  * - orderFormReminder4Html()       → Day 4 final abandoned-form reminder
  * 
- * For Customer.io event-driven sequences (drip campaigns, nurturing, reminders),
- * see: backend/src/services/customerio.service.ts
- * 
  * Brand primary: #FF8401 (orange), hover: #E67601
  * All templates use inline styles for maximum email client compatibility.
  */
@@ -354,7 +351,7 @@ export interface OrderConfirmationTemplateParams {
   propertyCity: string;
   propertyState: string;
   propertyZip: string;
-  propertyCounty?: string;
+  propertyCountry?: string;
   pin: string;
   closingDate?: string;
   deliveryPreference?: string;
@@ -374,7 +371,7 @@ export function orderConfirmationEmailHtml(
     propertyCity,
     propertyState,
     propertyZip,
-    propertyCounty,
+    propertyCountry,
     pin,
     closingDate,
     deliveryPreference,
@@ -400,8 +397,8 @@ export function orderConfirmationEmailHtml(
     { label: "Property", value: fullAddress },
   ];
 
-  if (propertyCounty) {
-    detailRows.push({ label: "County", value: propertyCounty });
+  if (propertyCountry) {
+    detailRows.push({ label: "Country", value: propertyCountry });
   }
 
   detailRows.push({ label: "PIN / Parcel ID", value: pin });
@@ -476,6 +473,8 @@ export interface AdminOrderNotificationTemplateParams {
   propertyState: string;
   propertyZip: string;
   price?: number | string | null;
+  paymentReceived?: number | string | null;
+  balanceRemaining?: number | string | null;
   source?: string | null;
   portalUrl: string;
 }
@@ -493,6 +492,8 @@ export function adminOrderNotificationEmailHtml(
     propertyState,
     propertyZip,
     price,
+    paymentReceived,
+    balanceRemaining,
     source,
     portalUrl,
   } = params;
@@ -523,8 +524,19 @@ export function adminOrderNotificationEmailHtml(
 
   if (price != null && Number(price) > 0) {
     detailRows.push({
-      label: "Price",
+      label: "Order total",
       value: `$${Number(price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    });
+  }
+
+  if (paymentReceived != null && Number(paymentReceived) > 0) {
+    detailRows.push({
+      label: "Payment received",
+      value: `$${Number(paymentReceived).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+    });
+    detailRows.push({
+      label: "Remaining balance",
+      value: `$${Math.max(0, Number(balanceRemaining ?? 0)).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
     });
   }
 
@@ -659,12 +671,8 @@ export function adminQuoteNotificationEmailHtml(
 
 // ─── Order Form Abandoned — Reminder Sequence ────────────────────────────────
 //
-// Four-day drip triggered by ORDER_FORM_STARTED when ORDER_FORM_COMPLETED has
-// not fired. Paste these HTML bodies into the corresponding Customer.io
-// campaign templates. Available event attributes:
-//   {{first_name}}       – client first name
-//   {{form_resume_url}}  – pre-filled link back to the public order form
-//   {{order_number}}     – draft order number
+// Four-day drip sent by the form-abandonment BullMQ worker when a draft has not
+// been completed. The supplied resume URL returns the client to their draft.
 
 export interface OrderFormReminderParams {
   clientFirstName: string;
@@ -871,6 +879,77 @@ export function orderFormReminder4Html(params: OrderFormReminderParams): string 
 
     <p style="margin:0 0 8px;font-size:13px;line-height:20px;color:#A1A1AA;">After this email we won't send any more reminders about this draft. If you decide to order a survey in the future, you're always welcome to start a new request at any time.</p>
     <p style="margin:0;font-size:13px;line-height:20px;color:#A1A1AA;">Questions? Reply to this email or give us a call — we're happy to help you get started.</p>
+  `);
+}
+
+export function quoteFormReminderHtml(params: {
+  clientFirstName: string;
+  formResumeUrl: string;
+  quoteNumber: string;
+  reminderNumber: number;
+}): string {
+  const finalReminder = params.reminderNumber === 4;
+  return layout(`
+    <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#18181B;line-height:28px;">${finalReminder ? "One last reminder" : "Your quote request is saved"}, ${params.clientFirstName}</h1>
+    <p style="margin:0 0 20px;font-size:15px;line-height:24px;color:#71717A;">Your survey quote request is still waiting for you. Pick up where you left off whenever you’re ready.</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 auto 24px;width:100%;"><tr><td align="center" style="background-color:#FFF3E6;border:2px solid #FF8401;border-radius:12px;padding:16px 20px;">
+      <span style="font-size:12px;font-weight:500;color:#71717A;text-transform:uppercase;letter-spacing:0.5px;">Draft Quote</span><br/>
+      <span style="font-size:26px;font-weight:700;color:#FF8401;">#${params.quoteNumber}</span>
+    </td></tr></table>
+    ${ctaButton(params.formResumeUrl, "Continue My Quote Request")}
+    <p style="margin:0;font-size:13px;line-height:20px;color:#A1A1AA;">Have questions? Reply to this email and we’ll be happy to help.</p>
+  `);
+}
+
+// ─── Proposal and Payment Reminders ─────────────────────────────────────────
+
+interface ClientReminderEmailParams {
+  clientFirstName: string;
+  sourceNumber: string;
+  sourceType: "quote" | "order";
+  reminderNumber: number;
+}
+
+export function proposalReminderEmailHtml(params: ClientReminderEmailParams & {
+  proposalUrl: string;
+}): string {
+  const label = params.sourceType === "quote" ? "proposal" : "order proposal";
+  const opening = params.reminderNumber === 1
+    ? `Your ${label} is ready to review and sign.`
+    : `We’re following up because your ${label} is still awaiting your signature.`;
+  return layout(`
+    <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#18181B;line-height:28px;">Your ${label} is ready, ${params.clientFirstName}</h1>
+    <p style="margin:0 0 20px;font-size:15px;line-height:24px;color:#71717A;">${opening}</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 auto 24px;width:100%;">
+      <tr><td align="center" style="background-color:#FFF3E6;border:2px solid #FF8401;border-radius:12px;padding:16px 20px;">
+        <span style="font-size:12px;font-weight:500;color:#71717A;text-transform:uppercase;letter-spacing:0.5px;">${params.sourceType}</span><br/>
+        <span style="font-size:26px;font-weight:700;color:#FF8401;">#${params.sourceNumber}</span>
+      </td></tr>
+    </table>
+    <p style="margin:0 0 4px;font-size:15px;line-height:24px;color:#71717A;">Please review the details and sign online when you’re ready:</p>
+    ${ctaButton(params.proposalUrl, "Review and Sign Proposal")}
+    <p style="margin:0;font-size:13px;line-height:20px;color:#A1A1AA;">If you have questions, simply reply to this email and our team will be happy to help.</p>
+  `);
+}
+
+export function paymentReminderEmailHtml(params: ClientReminderEmailParams & {
+  paymentUrl: string;
+}): string {
+  const label = params.sourceType === "quote" ? "proposal" : "order";
+  const opening = params.reminderNumber === 1
+    ? `Thank you for signing your ${label}. Payment is now due.`
+    : `This is a reminder that payment for your ${label} is still outstanding.`;
+  return layout(`
+    <h1 style="margin:0 0 8px;font-size:22px;font-weight:700;color:#18181B;line-height:28px;">Payment reminder, ${params.clientFirstName}</h1>
+    <p style="margin:0 0 20px;font-size:15px;line-height:24px;color:#71717A;">${opening}</p>
+    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:0 auto 24px;width:100%;">
+      <tr><td align="center" style="background-color:#FFF3E6;border:2px solid #FF8401;border-radius:12px;padding:16px 20px;">
+        <span style="font-size:12px;font-weight:500;color:#71717A;text-transform:uppercase;letter-spacing:0.5px;">${params.sourceType}</span><br/>
+        <span style="font-size:26px;font-weight:700;color:#FF8401;">#${params.sourceNumber}</span>
+      </td></tr>
+    </table>
+    ${ctaButton(params.paymentUrl, "Make a Payment")}
+    <p style="margin:0;font-size:13px;line-height:20px;color:#A1A1AA;">If you have already paid, please disregard this message. For questions, reply to this email.</p>
   `);
 }
 

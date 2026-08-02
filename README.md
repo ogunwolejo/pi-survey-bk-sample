@@ -10,7 +10,6 @@ Copy `.env.example` to `.env` and fill in the values. The table below covers var
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `HOLLY_EMAIL` | Optional | Email address of the admin (Holly) who receives new-order notifications. Leave blank to disable email notifications. |
 | `VAPID_PUBLIC_KEY` | Optional | Public VAPID key for browser push notifications. |
 | `VAPID_PRIVATE_KEY` | Optional | Private VAPID key — keep secret, never expose to clients. |
 | `VAPID_SUBJECT` | Optional | Contact URI sent with push requests (e.g. `mailto:noreply@pisurveying.com`). |
@@ -52,25 +51,15 @@ If this variable is left blank, webhook signature verification is skipped and a 
 
 ---
 
-## Seeded Employee Accounts
+## Initial account setup
 
-After running `npx prisma db seed`, the following employee accounts are available for login:
+No employee accounts or passwords are seeded. After deploying the migration, open
+`/create-account` in the portal to create the first Super Admin and any initial
+staff accounts. The form collects a full name, email address, display title, and
+system role for each person, then sends each person a magic sign-in link.
 
-| Role | Email | Password | Team | Platform Access |
-| ---- | ----- | -------- | ---- | --------------- |
-| Admin | `admin@pisurveying.com` | `Password123!` | Both | Both (web + mobile) |
-| Office Manager | `officemanager@pisurveying.com` | `Password123!` | Residential | Web only |
+The initial setup endpoint closes permanently as soon as the first account is
+created. Use the authenticated invitation flow for future staff members.
 
-The existing **Super Admin** account (`superadmin@pisurveying.com` or the value of `SEED_ADMIN_EMAIL`) is also created but does not have a credential account by default — use the invite flow or set one up manually.
-
-### Overriding the default password
-
-Set `SEED_EMPLOYEE_PASSWORD` in your `.env` to use a custom password for all seeded employees:
-
-```
-SEED_EMPLOYEE_PASSWORD=MyCustomPass123
-```
-
-### Production safety
-
-Employee accounts are **not** seeded when `NODE_ENV=production` unless you explicitly set `SEED_EMPLOYEES=true`.
+`npx prisma db seed` is an explicit command only; application startup never runs
+the seed script. It seeds non-user reference data such as holidays and settings.

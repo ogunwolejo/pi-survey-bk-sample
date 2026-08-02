@@ -109,35 +109,44 @@ export async function postMessage(
     select: { name: true },
   });
 
-  const realMentionIds = mentionUserIds.filter((id) => id !== "everyone");
-  if (realMentionIds.length > 0) {
-    const mentionedUsers = await prisma.user.findMany({
-      where: { id: { in: realMentionIds } },
-      select: { id: true, role: true },
-    });
+  const realMentionIds = mentionUserIds.filter((id) => id !== "everyone" && id !== userId);
+  const isEveryoneMentioned = mentionUserIds.includes("everyone");
+  if (isEveryoneMentioned || realMentionIds.length > 0) {
+    const mentionedUsers = realMentionIds.length > 0
+      ? await prisma.user.findMany({
+          where: { id: { in: realMentionIds }, isActive: true },
+          select: { id: true, role: true },
+        })
+      : [];
+    // @everyone deliberately targets every active account except the author.
+    // Notifications are stored before socket delivery, which guarantees that
+    // users who are offline see the alert the next time they open the app.
+    const notificationRecipients = isEveryoneMentioned
+      ? await prisma.user.findMany({
+          where: { isActive: true, id: { not: userId } },
+          select: { id: true, role: true },
+        })
+      : mentionedUsers;
+    const notificationType = isEveryoneMentioned ? "chat_message" : "chat_mention";
+    const notificationTitle = isEveryoneMentioned
+      ? `${postingUser?.name ?? "Someone"} sent a message to everyone`
+      : `${postingUser?.name ?? "Someone"} mentioned you`;
 
-    const notifications = mentionedUsers.map((u) => ({
-      userId: u.id,
-      type: "chat_mention",
-      title: `${postingUser?.name ?? "Someone"} mentioned you`,
-      message: content.substring(0, 200),
-      entityType: entityType as string,
-      entityId,
-    }));
+    const notifications = await Promise.all(notificationRecipients.map((recipient) =>
+      prisma.notification.create({
+        data: {
+          userId: recipient.id,
+          type: notificationType,
+          title: notificationTitle,
+          message: content.substring(0, 200),
+          entityType: entityType as string,
+          entityId,
+        },
+      }),
+    ));
 
-    if (notifications.length > 0) {
-      await prisma.notification.createMany({ data: notifications });
-    }
-
-    for (const u of mentionedUsers) {
-      io?.to(ROOM_PREFIXES.USER(u.id)).emit("notification:new", {
-        userId: u.id,
-        type: "chat_mention",
-        title: `${postingUser?.name ?? "Someone"} mentioned you`,
-        message: content.substring(0, 200),
-        entityType: entityType as string,
-        entityId,
-      });
+    for (const notification of notifications) {
+      io?.to(ROOM_PREFIXES.USER(notification.userId)).emit("notification:new", notification);
     }
 
     if (entityType === ChatEntityType.job) {

@@ -1,9 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
-import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { Prisma, type ResearchDocumentType } from "@prisma/client";
-import { envStore } from "../env-store";
+import { getDownloadPresignedUrl, getUploadPresignedUrl } from "../lib/s3";
 import { prisma } from "../lib/prisma";
 import { fileLogger as logger } from "../lib/logger";
 import { sendSuccess, sendPaginated, sendError, sendNoContent } from "../lib/response";
@@ -12,10 +10,6 @@ import { requireAuth } from "../middleware/auth.middleware";
 import { validateBody, validateQuery } from "../middleware/validate.middleware";
 
 const router = Router();
-
-// ─── S3 Client ────────────────────────────────────────────────────────────────
-
-const s3 = new S3Client({ region: envStore.AWS_REGION });
 
 const ALLOWED_CONTENT_TYPES = new Set([
   "application/pdf",
@@ -89,16 +83,7 @@ router.post("/upload", requireAuth, validateBody(uploadSchema), async (req, res)
     const sanitizedFilename = body.filename.replace(/[^a-zA-Z0-9._\-]/g, "_");
     const s3Key = `${body.entityType}/${body.entityId}/${Date.now()}-${sanitizedFilename}`;
 
-    const command = new PutObjectCommand({
-      Bucket: envStore.AWS_S3_BUCKET,
-      Key: s3Key,
-      ContentType: body.contentType,
-      ContentLength: body.fileSize,
-    });
-
-    const uploadUrl = await getSignedUrl(s3, command, {
-      expiresIn: UPLOAD_URL_EXPIRY_SECONDS,
-    });
+    const uploadUrl = await getUploadPresignedUrl(s3Key, body.contentType, UPLOAD_URL_EXPIRY_SECONDS);
 
     const document = await prisma.documentMetadata.create({
       data: {
@@ -146,15 +131,7 @@ router.get("/:id/download", requireAuth, async (req, res) => {
 
     if (!document) throw new NotFoundError("Document not found");
 
-    const command = new GetObjectCommand({
-      Bucket: envStore.AWS_S3_BUCKET,
-      Key: document.s3Key,
-      ResponseContentDisposition: `attachment; filename="${document.filename}"`,
-    });
-
-    const downloadUrl = await getSignedUrl(s3, command, {
-      expiresIn: DOWNLOAD_URL_EXPIRY_SECONDS,
-    });
+    const downloadUrl = await getDownloadPresignedUrl(document.s3Key, document.filename, DOWNLOAD_URL_EXPIRY_SECONDS);
 
     sendSuccess(res, {
       downloadUrl,

@@ -1,11 +1,9 @@
-import { S3Client, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { createClient } from "@supabase/supabase-js";
 import { randomUUID } from "crypto";
 import { envStore } from "../env-store";
 
-const s3 = new S3Client({ region: envStore.AWS_REGION });
-
-const BUCKET = envStore.AWS_S3_BUCKET;
+const storage = createClient(envStore.SUPABASE_URL, envStore.SUPABASE_SERVICE_ROLE_KEY);
+const BUCKET = envStore.SUPABASE_STORAGE_BUCKET;
 
 export function generateS3Key(prefix: string, entityId: string, filename: string): string {
   const sanitized = filename.replace(/[^a-zA-Z0-9.-]/g, "_");
@@ -18,12 +16,12 @@ export async function getUploadPresignedUrl(
   contentType: string,
   expiresIn = 3600
 ): Promise<string> {
-  const command = new PutObjectCommand({
-    Bucket: BUCKET,
-    Key: key,
-    ContentType: contentType,
-  });
-  return getSignedUrl(s3, command, { expiresIn });
+  const { data, error } = await storage.storage.from(BUCKET).createSignedUploadUrl(key);
+  if (error || !data) throw new Error(`Unable to create Supabase upload URL: ${error?.message ?? "unknown error"}`);
+  // Supabase signed upload URLs expire after two hours; the API does not allow a custom TTL.
+  void contentType;
+  void expiresIn;
+  return data.signedUrl;
 }
 
 export async function getDownloadPresignedUrl(
@@ -31,10 +29,15 @@ export async function getDownloadPresignedUrl(
   filename: string,
   expiresIn = 3600
 ): Promise<string> {
-  const command = new GetObjectCommand({
-    Bucket: BUCKET,
-    Key: key,
-    ResponseContentDisposition: `attachment; filename="${filename}"`,
+  const { data, error } = await storage.storage.from(BUCKET).createSignedUrl(key, expiresIn, {
+    download: filename,
   });
-  return getSignedUrl(s3, command, { expiresIn });
+  if (error || !data) throw new Error(`Unable to create Supabase download URL: ${error?.message ?? "unknown error"}`);
+  return data.signedUrl;
+}
+
+export async function downloadFile(key: string): Promise<Buffer> {
+  const { data, error } = await storage.storage.from(BUCKET).download(key);
+  if (error || !data) throw new Error(`Unable to download Supabase object: ${error?.message ?? "unknown error"}`);
+  return Buffer.from(await data.arrayBuffer());
 }

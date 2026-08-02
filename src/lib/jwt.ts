@@ -3,7 +3,7 @@ import { envStore } from "../env-store";
 
 export interface TokenPayload {
   userId: string;
-  name: string;
+  name?: string;
   email: string;
   role: string;
   team: string;

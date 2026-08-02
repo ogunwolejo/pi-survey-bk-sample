@@ -49,8 +49,8 @@ const JOB_TRANSITIONS: Record<JobStatus, JobStatus[]> = {
   [JobStatus.drafted]: [JobStatus.pls_review],
   [JobStatus.pls_review]: [JobStatus.ready_for_delivery, JobStatus.awaiting_corrections],
   [JobStatus.awaiting_corrections]: [JobStatus.drafting],
-  [JobStatus.ready_for_delivery]: [JobStatus.complete],
-  [JobStatus.complete]: [],
+  [JobStatus.ready_for_delivery]: [],
+  [JobStatus.complete]: [JobStatus.ready_for_delivery],
 };
 
 const INVOICE_TRANSITIONS: Record<InvoiceStatus, InvoiceStatus[]> = {
@@ -81,18 +81,18 @@ const TRANSITIONS = {
 
 export function canTransition<T extends EntityType>(
   type: T,
-  from: StatusEnumMap[T],
-  to: StatusEnumMap[T]
+  from: StatusEnumMap[T] | string,
+  to: StatusEnumMap[T] | string,
 ): boolean {
-  const transitions = TRANSITIONS[type] as Record<StatusEnumMap[T], StatusEnumMap[T][]>;
+  const transitions = TRANSITIONS[type] as Record<string, string[]>;
   return transitions[from]?.includes(to) ?? false;
 }
 
 export function getValidTransitions<T extends EntityType>(
   type: T,
-  from: StatusEnumMap[T]
+  from: StatusEnumMap[T] | string,
 ): StatusEnumMap[T][] {
-  const transitions = TRANSITIONS[type] as Record<StatusEnumMap[T], StatusEnumMap[T][]>;
+  const transitions = TRANSITIONS[type] as Record<string, StatusEnumMap[T][]>;
   return transitions[from] ?? [];
 }
 

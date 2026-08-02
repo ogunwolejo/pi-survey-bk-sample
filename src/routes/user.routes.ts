@@ -24,6 +24,7 @@ const listQuerySchema = z.object({
 
 const updateUserSchema = z.object({
   name: z.string().min(1).max(255).optional(),
+  title: z.string().trim().min(1).max(255).nullable().optional(),
   role: z
     .enum([
       "super_admin",
@@ -42,8 +43,9 @@ const updateUserSchema = z.object({
 });
 
 const inviteSchema = z.object({
-  email: z.string().email(),
+  email: z.string().email().transform((value) => value.toLowerCase().trim()),
   name: z.string().min(1).max(255),
+  title: z.string().trim().min(1).max(255).optional(),
   role: z.enum([
     "super_admin",
     "admin",
@@ -117,6 +119,7 @@ router.get(
           select: {
             id: true,
             name: true,
+            title: true,
             email: true,
             role: true,
             team: true,
@@ -202,6 +205,7 @@ router.get("/:id", requireAuth, async (req: Request, res: Response) => {
       select: {
         id: true,
         name: true,
+        title: true,
         email: true,
         role: true,
         team: true,
@@ -257,6 +261,7 @@ router.put(
         where: { id },
         data: {
           ...(body.name !== undefined && { name: body.name }),
+          ...(body.title !== undefined && { title: body.title }),
           ...(body.role !== undefined && { role: body.role }),
           ...(body.team !== undefined && { team: body.team }),
           ...(body.platform_access !== undefined && { platformAccess: body.platform_access }),
@@ -265,6 +270,7 @@ router.put(
         select: {
           id: true,
           name: true,
+          title: true,
           email: true,
           role: true,
           team: true,
@@ -291,9 +297,24 @@ router.post(
   validateBody(inviteSchema),
   async (req: Request, res: Response) => {
     try {
-      const { email, name, role, platform_access, team } =
+      const { email, name, title, role, platform_access, team } =
         req.body as z.infer<typeof inviteSchema>;
       const createdBy = req.user!.userId;
+
+      const now = new Date();
+      const [existingUser, pendingInvitation] = await Promise.all([
+        prisma.user.findUnique({ where: { email }, select: { id: true } }),
+        prisma.invitation.findFirst({
+          where: { email, usedAt: null, expiresAt: { gt: now } },
+          select: { id: true },
+        }),
+      ]);
+      if (existingUser) {
+        throw new ConflictError("An account already exists for this email address");
+      }
+      if (pendingInvitation) {
+        throw new ConflictError("A pending invitation already exists for this email address");
+      }
 
       const token = uuidv4();
       const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
@@ -303,6 +324,7 @@ router.post(
           token,
           email,
           name,
+          title,
           role,
           platformAccess: platform_access,
           team,
